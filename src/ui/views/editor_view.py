@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from src.ui.components.player_widget import PlayerWidget
 
 class EditorView(QWidget):
 
@@ -57,16 +58,8 @@ class EditorView(QWidget):
         center_layout.addWidget(panel_left, stretch=1)
 
         #visualisation vidéo (centre)
-        panel_player =QFrame()
-        panel_player.setStyleSheet(
-            "background-color: #000000; border-radius: 8px;"
-        )
-        layout_player = QVBoxLayout(panel_player)
-        player_placeholder = QLabel("Zone Prévisualisation Vidéo")
-        player_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        player_placeholder.setStyleSheet("color: #888888; font-size: 16px;")
-        layout_player.addWidget(player_placeholder)
-        center_layout.addWidget(panel_player, stretch=3)
+        self.player_widget = PlayerWidget()
+        center_layout.addWidget(self.player_widget, stretch=3)
 
         #effet et propriété (droite)
         panel_right = QFrame()
