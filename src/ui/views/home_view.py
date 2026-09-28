@@ -1,7 +1,6 @@
 from PyQt6.QtGui import QFont, QPixmap
-from PyQt6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget, QListWidget, QListWidgetItem
+from PyQt6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget, QListWidget, QListWidgetItem, QHBoxLayout
 from PyQt6.QtCore import Qt
-
 from src.data import list_recent_projects
 from pathlib import Path
 
