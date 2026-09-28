@@ -1,0 +1,6 @@
+PyQt6
+opencv-python-headless
+numpy
+moviepy
+av
+pillow

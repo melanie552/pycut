@@ -1,0 +1,16 @@
+# Environnement virtuel Python
+venv/
+.venv/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+
+# IDEs et éditeurs
+.vscode/
+.idea/
+
+# Fichiers projets / exports vidéo temporaires
+*.mp4
+*.avi
+*.mov
