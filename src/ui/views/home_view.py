@@ -4,8 +4,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QPixmap
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
-
+ASSETS_DIR = Path(__file__).resolve().parents[3] / "assets" / "icons"
 
 class HomeView(QWidget):
 
