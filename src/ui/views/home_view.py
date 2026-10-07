@@ -65,7 +65,7 @@ class HomeView(QWidget):
                 border: 2px dashed #E0B0FF;
             }
         """)
-        btn_new_project.clicked.connect(self.on_open_editor)
+        btn_new_project.clicked.connect(lambda: self.on_open_editor())
         layout.addWidget(btn_new_project)
 
         # Liste des projets récents
@@ -113,6 +113,9 @@ class HomeView(QWidget):
 
         layout.addStretch()
         self.setLayout(layout)
+
+    def refresh_projects(self):
+        self._load_recent_projects()
 
     def _load_recent_projects(self):
         """Remplit la grille à partir du registre SQLite (une carte = miniature + nom)."""

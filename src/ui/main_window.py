@@ -2,6 +2,7 @@ from PyQt6.QtWidgets import QMainWindow, QStackedWidget
 from src.ui.views.editor_view import EditorView
 from src.ui.views.home_view import HomeView
 
+
 class MainWindow(QMainWindow):
 
     def __init__(self):
@@ -13,19 +14,30 @@ class MainWindow(QMainWindow):
         self.stacked_widget = QStackedWidget()
         self.setCentralWidget(self.stacked_widget)
 
-        # Instanciation des vues
+        # Seule la vue d'accueil existe dès le départ.
+        # L'éditeur est créé à la demande (voir show_editor_screen),
+        # pour pouvoir lui passer le projet à ouvrir.
         self.home_view = HomeView(on_open_editor_callback=self.show_editor_screen)
-        self.editor_view = EditorView(on_back_home_callback=self.show_home_screen)
+        self.editor_view = None
 
-        # Ajout au QStackedWidget
         self.stacked_widget.addWidget(self.home_view)  # Index 0
-        self.stacked_widget.addWidget(self.editor_view)  # Index 1
 
-        # Écran d'accueil au démarrage
         self.show_home_screen()
 
     def show_home_screen(self):
-        self.stacked_widget.setCurrentIndex(0)
+        self.stacked_widget.setCurrentWidget(self.home_view)
 
-    def show_editor_screen(self):
-        self.stacked_widget.setCurrentIndex(1)
+        self.home_view.refresh_projects()
+        if self.editor_view is not None:
+            self.editor_view.cleanup()  # <- stoppe le lecteur AVANT de détruire
+            self.stacked_widget.removeWidget(self.editor_view)
+            self.editor_view.deleteLater()
+            self.editor_view = None
+
+    def show_editor_screen(self, file_path: str | None = None):
+        self.editor_view = EditorView(
+            on_back_home_callback=self.show_home_screen,
+            file_path=file_path,
+        )
+        self.stacked_widget.addWidget(self.editor_view)
+        self.stacked_widget.setCurrentWidget(self.editor_view)
