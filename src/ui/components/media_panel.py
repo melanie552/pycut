@@ -147,6 +147,10 @@ class MediaPanelWidget(QFrame):
         )  # Stocke le chemin d'accès absolu
         self.list_widget.addItem(item)
 
+  def get_media_paths(self) -> list[str]:
+    """Tous les chemins actuellement importés, pour la sauvegarde du projet."""
+    return list(self.media_files.values())
+
   def _on_item_double_clicked(self, item: QListWidgetItem):
     """Envoie le chemin de la vidéo sélectionnée pour la lire dans le lecteur."""
     file_path = item.data(Qt.ItemDataRole.UserRole)

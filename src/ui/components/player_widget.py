@@ -233,3 +233,10 @@ class PlayerWidget(QWidget):
         pos_str = f"{pos_sec // 60:02d}:{pos_sec % 60:02d}"
         dur_str = f"{dur_sec // 60:02d}:{dur_sec % 60:02d}"
         self.lbl_time.setText(f"{pos_str} / {dur_str}")
+
+    def stop_and_release(self):
+        """À appeler avant de détruire ce widget, pour que QMediaPlayer
+        arrête proprement le flux FFmpeg au lieu de laisser le pipeline
+        en cours au moment du deleteLater (source de freeze)."""
+        self.media_player.stop()
+        self.media_player.setSource(QUrl())
