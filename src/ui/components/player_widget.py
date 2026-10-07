@@ -1,5 +1,5 @@
 import os
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal, QTimer
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWidgets import (
@@ -11,6 +11,35 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+class HoldButton(QPushButton):
+    held = pyqtSignal(bool)
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.timer = QTimer()
+        self.timer.setInterval(100)  # Vitesse défilement
+        self.timer.timeout.connect(self._on_timeout)
+        self.is_held = False
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.is_holding = True
+            self.held.emit(True)  
+            self.timer.start()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and self.is_holding:
+            self.is_holding = False
+            self.timer.stop()
+            self.held.emit(False)
+
+    def _on_timeout(self):
+        if self.is_holding:
+            self.held.emit(True)
+
 
 class PlayerWidget(QWidget):
 
@@ -76,11 +105,40 @@ class PlayerWidget(QWidget):
             "background-color: #3A1F5D; color: white; border-radius: 4px;"
         )
 
+        self.btn_fast_forward = HoldButton("⏩")
+        self.btn_fast_forward.setFixedHeight(40)
+        self.btn_fast_forward.setStyleSheet(
+            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+        )
+
+        self.btn_rewind = HoldButton("⏪")
+        self.btn_rewind.setFixedHeight(40)
+        self.btn_rewind.setStyleSheet(
+            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+        )
+
+        self.btn_frame_forward = QPushButton("⏭")
+        self.btn_frame_forward.setFixedHeight(40)
+        self.btn_frame_forward.setStyleSheet(
+            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+        )   
+
+        self.btn_frame_backward = QPushButton("⏮")
+        self.btn_frame_backward.setFixedHeight(40)
+        self.btn_frame_backward.setStyleSheet(
+            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+        )
+
         self.lbl_time = QLabel("00:00 / 00:00")
         self.lbl_time.setStyleSheet("color: #E0B0FF; font-weight: bold;")
 
         controls_layout.addWidget(self.btn_import)
+        controls_layout.addWidget(self.btn_frame_backward)
+        controls_layout.addWidget(self.btn_rewind)
         controls_layout.addWidget(self.btn_play)
+        controls_layout.addWidget(self.btn_fast_forward)
+        controls_layout.addWidget(self.btn_frame_forward)
+
         controls_layout.addWidget(self.lbl_time)
         controls_layout.addStretch()
 
@@ -90,6 +148,10 @@ class PlayerWidget(QWidget):
         #bouton
         self.btn_import.clicked.connect(self.open_file)
         self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_fast_forward.held.connect(self.fast_forward_hold)
+        self.btn_rewind.held.connect(self.rewind_hold)
+        self.btn_frame_forward.clicked.connect(self.frame_forward)
+        self.btn_frame_backward.clicked.connect(self.frame_backward)
 
         #signal lecteur
         self.media_player.positionChanged.connect(self._on_position_changed)
@@ -113,6 +175,10 @@ class PlayerWidget(QWidget):
         self.btn_play.setEnabled(True)
         self.media_player.play()
         self.btn_play.setText("⏸")
+        self.btn_rewind.setEnabled(True)
+        self.btn_fast_forward.setEnabled(True)
+        self.btn_frame_forward.setEnabled(True)
+        self.btn_frame_backward.setEnabled(True)
 
     def toggle_play(self):
         """Bascule entre Lecture et pause"""
@@ -124,6 +190,28 @@ class PlayerWidget(QWidget):
         else:
             self.media_player.play()
             self.btn_play.setText("⏸")
+
+    def fast_forward_hold(self, active: bool):
+        """Avance en x2"""
+        if active:
+            new_position = self.media_player.position() + 1500
+            self.media_player.setPosition(min(new_position, self.media_player.duration()))
+
+    def rewind_hold(self, active: bool):
+        """Recul en x2"""
+        if active:
+            new_position = self.media_player.position() - 1500
+            self.media_player.setPosition(max(new_position, 0))
+
+    def frame_forward(self):
+        """Avance d'une frame (1/30 secondes)"""
+        new_position = self.media_player.position() + 33
+        self.media_player.setPosition(min(new_position, self.media_player.duration()))
+
+    def frame_backward(self):
+        """Recul d'une frame (1/30 secondes)"""
+        new_position = self.media_player.position() - 33
+        self.media_player.setPosition(max(new_position, 0))
 
     def _on_position_changed(self, position : int):
         """Met a jour le slider et le temps ecoucler"""
