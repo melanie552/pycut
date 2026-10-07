@@ -21,20 +21,30 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.data import init_db, create_project, list_recent_projects, delete_project
+from src.data.database import DB_PATH
+
+# Supprime la base existante pour repartir de zéro à chaque exécution du script
+if DB_PATH.exists():
+    DB_PATH.unlink()
+    print(f"Base existante supprimée ({DB_PATH})")
 
 init_db()
+
+# Dossier de test portable : ~/Documents/PyCut sur Windows/Linux/Mac,
+# fonctionne pour n'importe quel membre de l'équipe sans modification.
+TEST_PROJECTS_DIR = Path.home() / "pycutproject" 
 
 # Insère deux projets factices
 p1 = create_project(
     name="Vacances Bretagne",
-    file_path="C:/Users/melanie/Documents/PyCut/vacances_bretagne.pycut",
-    thumbnail_path=None,
+    file_path=str(TEST_PROJECTS_DIR / "vacances_bretagne.pycut"),
+    thumbnail_path=str(TEST_PROJECTS_DIR / "canard.jpg"),
     duration=45.2,
 )
 p2 = create_project(
     name="Anniversaire soeur",
-    file_path="C:/Users/melanie/Documents/PyCut/anniversaire.pycut",
-    thumbnail_path=None,
+    file_path=str(TEST_PROJECTS_DIR / "anniversaire.pycut"),
+    thumbnail_path=str(TEST_PROJECTS_DIR / "canardd.jpg"),
     duration=120.0,
 )
 
