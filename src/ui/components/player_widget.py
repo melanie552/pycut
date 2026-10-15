@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -65,7 +66,17 @@ class PlayerWidget(QWidget):
             "background-color: #000000; border-radius: 8px;"
         )
         self.media_player.setVideoOutput(self.video_widget)
-        layout.addWidget(self.video_widget, stretch=4)
+
+        # Tant qu'aucune vidéo n'est chargée, on affiche un fond noir 
+        self.video_placeholder = QWidget()
+        self.video_placeholder.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.video_placeholder.setStyleSheet(
+            "background-color: #000000; border-radius: 8px;"
+        )
+        self.video_stack = QStackedWidget()
+        self.video_stack.addWidget(self.video_placeholder)
+        self.video_stack.addWidget(self.video_widget)
+        layout.addWidget(self.video_stack, stretch=4)
 
         #barre de progression
         self.slider = QSlider(Qt.Orientation.Horizontal)
@@ -171,6 +182,7 @@ class PlayerWidget(QWidget):
     def load_video(self, file_path: str):
         """Charge un fichier vidéo dans le lecteur"""
         self.video_path = file_path
+        self.video_stack.setCurrentWidget(self.video_widget)
         self.media_player.setSource(QUrl.fromLocalFile(file_path))
         self.btn_play.setEnabled(True)
         self.media_player.play()
