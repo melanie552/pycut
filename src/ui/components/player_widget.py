@@ -1,5 +1,7 @@
 import os
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal, QTimer
+from pathlib import Path
+from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal, QTimer, QSize
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWidgets import (
@@ -11,6 +13,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+ICONS_DIR = Path(__file__).resolve().parents[4] / "images"
 
 class HoldButton(QPushButton):
     held = pyqtSignal(bool)
@@ -99,34 +103,44 @@ class PlayerWidget(QWidget):
             " border-radius: 4px;"
         )
 
-        self.btn_play = QPushButton("▶")
-        self.btn_play.setFixedHeight(40)
+        self.btn_play = QPushButton()
+        self.btn_play.setFixedSize(30,30)
+        self.btn_play.setIcon(QIcon(str(ICONS_DIR / "play.png")))
+        self.btn_play.setIconSize(QSize(18, 18))
         self.btn_play.setStyleSheet(
-            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+            "background-color: #3A1F5D; border-radius: 4px; border: none;"
         )
 
-        self.btn_fast_forward = HoldButton("⏩")
-        self.btn_fast_forward.setFixedHeight(40)
+        self.btn_fast_forward = HoldButton()
+        self.btn_fast_forward.setFixedSize(30,30)
+        self.btn_fast_forward.setIcon(QIcon(str(ICONS_DIR / "avance-rapide.png")))
+        self.btn_fast_forward.setIconSize(QSize(18, 18))
         self.btn_fast_forward.setStyleSheet(
-            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+            "background-color: #3A1F5D; border-radius: 4px; border: none;"
         )
 
-        self.btn_rewind = HoldButton("⏪")
-        self.btn_rewind.setFixedHeight(40)
+        self.btn_rewind = HoldButton()
+        self.btn_rewind.setFixedSize(30,30)
+        self.btn_rewind.setIcon(QIcon(str(ICONS_DIR / "retour-rapide.png")))
+        self.btn_rewind.setIconSize(QSize(18, 18))
         self.btn_rewind.setStyleSheet(
-            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+            "background-color: #3A1F5D; border-radius: 4px; border: none;"
         )
 
-        self.btn_frame_forward = QPushButton("⏭")
-        self.btn_frame_forward.setFixedHeight(40)
+        self.btn_frame_forward = QPushButton()
+        self.btn_frame_forward.setFixedSize(30,30)
+        self.btn_frame_forward.setIcon(QIcon(str(ICONS_DIR / "avance-frame.png")))
+        self.btn_frame_forward.setIconSize(QSize(18, 18))
         self.btn_frame_forward.setStyleSheet(
-            "background-color: #3A1F5D; color: white; border-radius: 4px;"
-        )   
+            "background-color: #3A1F5D; border-radius: 4px; border: none;"
+        )  
 
-        self.btn_frame_backward = QPushButton("⏮")
-        self.btn_frame_backward.setFixedHeight(40)
+        self.btn_frame_backward = QPushButton()
+        self.btn_frame_backward.setFixedSize(30,30)
+        self.btn_frame_backward.setIcon(QIcon(str(ICONS_DIR / "retour-frame.png")))
+        self.btn_frame_backward.setIconSize(QSize(18, 18))
         self.btn_frame_backward.setStyleSheet(
-            "background-color: #3A1F5D; color: white; border-radius: 4px;"
+            "background-color: #3A1F5D; border-radius: 4px; border: none;"
         )
 
         self.lbl_time = QLabel("00:00 / 00:00")
@@ -174,7 +188,7 @@ class PlayerWidget(QWidget):
         self.media_player.setSource(QUrl.fromLocalFile(file_path))
         self.btn_play.setEnabled(True)
         self.media_player.play()
-        self.btn_play.setText("⏸")
+        self.btn_play.setIcon(QIcon(str(ICONS_DIR / "pause.png")))
         self.btn_rewind.setEnabled(True)
         self.btn_fast_forward.setEnabled(True)
         self.btn_frame_forward.setEnabled(True)
@@ -186,10 +200,10 @@ class PlayerWidget(QWidget):
             self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         ):
             self.media_player.pause()
-            self.btn_play.setText("▶")
+            self.btn_play.setIcon(QIcon(str(ICONS_DIR / "play.png")))
         else:
             self.media_player.play()
-            self.btn_play.setText("⏸")
+            self.btn_play.setIcon(QIcon(str(ICONS_DIR / "pause.png")))
 
     def fast_forward_hold(self, active: bool):
         """Avance en x2"""
