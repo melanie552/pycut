@@ -1,5 +1,8 @@
 from pathlib import Path
 
+from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QSize
+
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -44,7 +47,13 @@ class EditorView(QWidget):
 
         # Barre de navigation
         top_bar = QHBoxLayout()
-        btn_back = QPushButton("<- Projets")
+        ROOT_DIR = Path(__file__).resolve().parents[4]  
+        image_path = ROOT_DIR / "images" / "fleche-retour.png"
+
+        icon_retour = QIcon(str(image_path))
+        btn_back = QPushButton(" Projets")
+        btn_back.setIcon(icon_retour)
+        btn_back.setIconSize(QSize(20, 20))
         btn_back.setStyleSheet(
             "background-color: #3A1F5D; color: white; border-radius: 4px; padding:"
             " 6px 12px;"
@@ -54,7 +63,7 @@ class EditorView(QWidget):
         self.file_title = QLabel(self.project_name)
         self.file_title.setStyleSheet("color: white; font-weight: bold;")
 
-        btn_save = QPushButton("Enregistrer")
+        btn_save = QPushButton("💾 Enregistrer")
         btn_save.setStyleSheet(
             "background-color: #5D2A80; color: white; border-radius: 4px; padding:"
             " 6px 12px;"
