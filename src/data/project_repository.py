@@ -8,6 +8,7 @@ de changer de mécanisme de stockage plus tard sans toucher à l'UI.
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from .database import get_connection
@@ -71,12 +72,31 @@ def list_recent_projects(limit: int = 20) -> list[Project]:
         return [Project(**dict(row)) for row in rows]
 
 
-def delete_project(project_id: int) -> None:
-    """Retire un projet du registre. Ne supprime PAS le fichier .pycut sur le disque
-    (à gérer séparément si tu veux proposer 'supprimer aussi le fichier')."""
+def delete_project(project_id: int, delete_files: bool = False) -> list[str]:
+    """Retire un projet du registre.
+
+    Si delete_files=True, supprime aussi du disque le fichier projet (.pycut)
+    et la miniature (.jpg). Retourne la liste des fichiers qui n'ont pas pu
+    être supprimés (fichier verrouillé, droits, ...) ; liste vide si tout s'est bien passé.
+    """
     with get_connection() as conn:
+        row = conn.execute(
+            "SELECT file_path, thumbnail_path FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         conn.commit()
+
+    failed: list[str] = []
+    if delete_files and row:
+        for path in (row["file_path"], row["thumbnail_path"]):
+            if not path:
+                continue
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                failed.append(path)
+    return failed
 
 
 def get_project_by_path(file_path: str) -> Optional[Project]:
