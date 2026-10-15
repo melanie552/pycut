@@ -1,6 +1,6 @@
 import os
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QMimeData, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QDrag, QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 
 
 class MediaListWidget(QListWidget):
-  """QListWidget personnalisé gérant le Drag & Drop de fichiers vidéo depuis l'OS."""
+  """QListWidget personnalisé gérant l'importation par Drag & Drop et le départ de Drag vers la Timeline."""
 
   files_dropped = pyqtSignal(list)
 
@@ -24,9 +24,7 @@ class MediaListWidget(QListWidget):
     super().__init__(parent)
     self.setAcceptDrops(True)
     self.setDragEnabled(True)
-    self.setSelectionMode(
-        QAbstractItemView.SelectionMode.SingleSelection
-    )  # Permet la sélection
+    self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
     self.setIconSize(QSize(32, 32))
     self.setStyleSheet("""
             QListWidget {
@@ -51,6 +49,25 @@ class MediaListWidget(QListWidget):
             }
         """)
 
+  # --- Gestion de l'émission (Drag vers la Timeline) ---
+  def startDrag(self, supportedActions):
+    item = self.currentItem()
+    if item is None:
+      return
+
+    file_path = item.data(Qt.ItemDataRole.UserRole)
+    if not file_path:
+      return
+
+    mime_data = QMimeData()
+    # On transmet le chemin du fichier sous forme de texte MIME
+    mime_data.setText(file_path)
+
+    drag = QDrag(self)
+    drag.setMimeData(mime_data)
+    drag.exec(Qt.DropAction.CopyAction)
+
+  # --- Gestion de la réception (Drop depuis l'OS) ---
   def dragEnterEvent(self, event):
     if event.mimeData().hasUrls():
       event.acceptProposedAction()
@@ -76,31 +93,25 @@ class MediaListWidget(QListWidget):
 
 
 class MediaPanelWidget(QFrame):
-  """Panneau complet pour la zone des ressources (bouton d'import + liste Drag&Drop)."""
 
-  media_selected = pyqtSignal(
-      str
-  )  # Émis quand une vidéo est double-cliquée/sélectionnée
+  media_selected = pyqtSignal(str)
 
   def __init__(self, parent=None):
     super().__init__(parent)
-    self.media_files = {}  # Dict {nom_fichier: chemin_complet}
+    self.media_files = {}
     self._init_ui()
 
   def _init_ui(self):
     self.setStyleSheet(
         "background-color: #2D1B4E; border-radius: 8px; padding: 8px;"
     )
-
     layout = QVBoxLayout(self)
     layout.setContentsMargins(6, 6, 6, 6)
 
-    # Titre du panneau
     lbl_title = QLabel("Ressources")
     lbl_title.setStyleSheet("color: #E0B0FF; font-weight: bold; font-size: 14px;")
     layout.addWidget(lbl_title)
 
-    # Bouton Importer
     self.btn_import = QPushButton("+ Importer Média")
     self.btn_import.setStyleSheet("""
             QPushButton {
@@ -117,7 +128,6 @@ class MediaPanelWidget(QFrame):
     self.btn_import.clicked.connect(self._on_import_button_clicked)
     layout.addWidget(self.btn_import)
 
-    # Liste réceptive au Drag & Drop
     self.list_widget = MediaListWidget()
     self.list_widget.files_dropped.connect(self.add_media_files)
     self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
@@ -134,25 +144,15 @@ class MediaPanelWidget(QFrame):
       self.add_media_files(file_paths)
 
   def add_media_files(self, file_paths: list[str]):
-    """Ajoute les fichiers vidéo dans le panneau de ressources s'ils ne sont pas déjà présents."""
     for path in file_paths:
       file_name = os.path.basename(path)
       if file_name not in self.media_files:
         self.media_files[file_name] = path
-
-        # Création de l'élément dans la liste UI
         item = QListWidgetItem(f" 🎬  {file_name}")
-        item.setData(
-            Qt.ItemDataRole.UserRole, path
-        )  # Stocke le chemin d'accès absolu
+        item.setData(Qt.ItemDataRole.UserRole, path)
         self.list_widget.addItem(item)
 
-  def get_media_paths(self) -> list[str]:
-    """Tous les chemins actuellement importés, pour la sauvegarde du projet."""
-    return list(self.media_files.values())
-
   def _on_item_double_clicked(self, item: QListWidgetItem):
-    """Envoie le chemin de la vidéo sélectionnée pour la lire dans le lecteur."""
     file_path = item.data(Qt.ItemDataRole.UserRole)
     if file_path:
       self.media_selected.emit(file_path)
