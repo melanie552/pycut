@@ -2,7 +2,7 @@ import os
 import uuid
 import cv2
 from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QMessageBox
 
 from src.ui.components.timeline_scene import TimelineScene
 from src.ui.components.timeline_view import TimelineView
@@ -22,7 +22,7 @@ def get_media_duration(file_path: str) -> float:
 
 
 class TimelineWidget(QFrame):
-    """Composant complet de la timeline (ajout de pistes, zoom, tête de lecture)."""
+    """Composant complet de la timeline (ajout de pistes, zoom, coupe, tête de lecture)."""
 
     playhead_changed = pyqtSignal(float)
     clip_selected = pyqtSignal(object)
@@ -76,6 +76,18 @@ class TimelineWidget(QFrame):
         btn_zoom_in.setToolTip("Zoomer")
         btn_zoom_in.clicked.connect(lambda: self.scene.set_zoom(self.scene.pps + 8.0))
 
+        btn_split = QPushButton("✂ Couper")
+        btn_split.setStyleSheet(btn_style)
+        btn_split.setToolTip("Couper le clip à la tête de lecture (C)")
+        btn_split.clicked.connect(self.split_at_playhead)
+
+        btn_remove_track = QPushButton("− Piste")
+        btn_remove_track.setStyleSheet(btn_style)
+        btn_remove_track.setToolTip(
+            "Supprimer la piste sélectionnée (ou la dernière piste)"
+        )
+        btn_remove_track.clicked.connect(self._on_remove_track_clicked)
+
         btn_delete = QPushButton("🗑 Supprimer clip")
         btn_delete.setStyleSheet(btn_style)
         btn_delete.clicked.connect(lambda: self.scene.remove_selected_clip())
@@ -84,9 +96,11 @@ class TimelineWidget(QFrame):
         toolbar.addWidget(self.lbl_timecode)
         toolbar.addWidget(btn_add_video)
         toolbar.addWidget(btn_add_audio)
+        toolbar.addWidget(btn_remove_track)
         toolbar.addStretch()
         toolbar.addWidget(btn_zoom_out)
         toolbar.addWidget(btn_zoom_in)
+        toolbar.addWidget(btn_split)
         toolbar.addWidget(btn_delete)
         layout.addLayout(toolbar)
 
@@ -97,6 +111,9 @@ class TimelineWidget(QFrame):
         self.view.media_dropped.connect(self._on_media_dropped)
         self.scene.playhead_moved.connect(self._on_playhead_moved)
         self.scene.clip_selected.connect(self.clip_selected.emit)
+
+    def split_at_playhead(self) -> bool:
+        return self.scene.split_at(self.scene.playhead_time)
 
     def _on_media_dropped(self, file_path: str, track_index: int, start_time: float):
         duration = get_media_duration(file_path)
@@ -171,3 +188,33 @@ class TimelineWidget(QFrame):
         for clip in clips:
             self.scene.add_clip(dict(clip))
         self.scene._update_scene_rect()
+
+    def _on_remove_track_clicked(self):
+        target_idx = self.scene.selected_track_index
+        if target_idx is None:
+            audio_indices = [
+                i for i, t in enumerate(self.scene.tracks) if t.get("type") == "audio"
+            ]
+            target_idx = (
+                audio_indices[-1] if audio_indices else len(self.scene.tracks) - 1
+            )
+
+        if 0 <= target_idx < len(self.scene.tracks):
+            has_clips = any(
+                int(item.clip_data.get("track_index", -1)) == target_idx
+                for item in self.scene.clip_items
+            )
+            if has_clips:
+
+                track_name = self.scene.tracks[target_idx].get("name", "cette piste")
+                reply = QMessageBox.question(
+                    self,
+                    "Supprimer la piste",
+                    f"La piste « {track_name} » contient des clips. Supprimer la piste et ses clips ?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+
+        self.scene.remove_track(target_idx)

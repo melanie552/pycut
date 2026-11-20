@@ -2,6 +2,7 @@ import uuid
 from PyQt6.QtCore import QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QGraphicsLineItem, QGraphicsScene
+import math
 
 from src.ui.components.clip_item import ClipItem
 
@@ -23,7 +24,9 @@ class TimelineScene(QGraphicsScene):
         self.total_seconds = 120
         self.playhead_time = 0.0
         self._scrubbing_ruler = False
+        self._scrubbing_playhead = False
 
+        self.selected_track_index: int | None = None
         self.tracks: list[dict] = [
             {"id": str(uuid.uuid4()), "name": "Vidéo 2", "type": "video"},
             {"id": str(uuid.uuid4()), "name": "Vidéo 1", "type": "video"},
@@ -35,12 +38,27 @@ class TimelineScene(QGraphicsScene):
         self._setup_playhead()
         self._update_scene_rect()
 
+
     def _setup_playhead(self):
         self.playhead_line = QGraphicsLineItem()
         self.playhead_line.setPen(QPen(QColor("#FF4757"), 2))
         self.playhead_line.setZValue(100)
         self.addItem(self.playhead_line)
         self.set_playhead_time(0.0)
+
+    def _playhead_x(self) -> float:
+        return HEADER_WIDTH + self.playhead_time * self.pps
+
+    def _is_near_playhead(self, pos, tolerance_px: float = 6.0) -> bool:
+        total_height = RULER_HEIGHT + len(self.tracks) * TRACK_HEIGHT
+        if pos.x() < HEADER_WIDTH or pos.y() < 0.0 or pos.y() > total_height:
+            return False
+        return abs(pos.x() - self._playhead_x()) <= tolerance_px
+
+    def _scrub_to_scene_x(self, x: float):
+        new_time = max(0.0, (x - HEADER_WIDTH) / self.pps)
+        self.set_playhead_time(new_time)
+        self.playhead_moved.emit(self.playhead_time)
 
     def _update_scene_rect(self):
         width = HEADER_WIDTH + self.total_seconds * self.pps
@@ -101,6 +119,74 @@ class TimelineScene(QGraphicsScene):
         else:
             self.clip_selected.emit(None)
 
+    def _find_split_target(self, time_sec: float, min_duration: float) -> ClipItem | None:
+        def contains_cut(item: ClipItem) -> bool:
+            c = item.clip_data
+            start = float(c["start_time"])
+            end = start + float(c["duration"])
+            return (time_sec - start) >= min_duration and (end - time_sec) >= min_duration
+
+        selected = [
+            item
+            for item in self.selectedItems()
+            if isinstance(item, ClipItem) and contains_cut(item)
+        ]
+        if selected:
+            return selected[0]
+
+        candidates = [item for item in self.clip_items if contains_cut(item)]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item.clip_data.get("track_index", 0))
+        return candidates[0]
+
+    def split_at(
+        self, time_sec: float | None = None, min_duration: float = 0.05
+    ) -> bool:
+        """Coupe le clip sélectionné (si sous la tête de lecture) ou le clip sous la tête de lecture."""
+        t = self.playhead_time if time_sec is None else float(time_sec)
+        target_item = self._find_split_target(t, min_duration)
+        if target_item is None:
+            return False
+
+        left_data = target_item.clip_data
+        old_start = float(left_data["start_time"])
+        old_duration = float(left_data["duration"])
+        old_in = float(left_data.get("in_point", 0.0))
+        old_out = float(left_data.get("out_point", old_in + old_duration))
+
+        cut_time = round(t, 3)
+        delta = round(cut_time - old_start, 3)
+        right_duration = round(old_duration - delta, 3)
+
+        if delta < min_duration or right_duration < min_duration:
+            return False
+
+        left_data["duration"] = delta
+        left_data["out_point"] = round(old_in + delta, 3)
+        target_item.update_geometry(self.pps, self.tracks)
+
+        right_in = round(old_in + delta, 3)
+        right_data = {
+            "id": str(uuid.uuid4()),
+            "name": left_data["name"],
+            "file_path": left_data["file_path"],
+            "track_index": left_data["track_index"],
+            "start_time": cut_time,
+            "duration": right_duration,
+            "in_point": right_in,
+            "out_point": max(right_in + right_duration, old_out),
+        }
+        self.add_clip(right_data)
+
+        self.clearSelection()
+        right_item = self.clip_items[-1]
+        right_item.setSelected(True)
+
+        self.clip_selected.emit(right_data)
+        self.timeline_changed.emit()
+        return True
+
     def drawBackground(self, painter: QPainter, rect: QRectF):
         painter.fillRect(rect, QColor("#1A0C2E"))
 
@@ -142,6 +228,13 @@ class TimelineScene(QGraphicsScene):
                 f"{badge} {track['name']}",
             )
 
+            if idx == self.selected_track_index:
+                painter.save()
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#F1C40F"), 2))
+                painter.drawRect(QRectF(1, y + 1, HEADER_WIDTH - 2, TRACK_HEIGHT - 2))
+                painter.restore()
+
         step = 5 if self.pps >= 20 else 10
         painter.setFont(QFont("Sans", 8))
         for sec in range(0, self.total_seconds + 1, step):
@@ -156,28 +249,40 @@ class TimelineScene(QGraphicsScene):
 
     def mousePressEvent(self, event):
         pos = event.scenePos()
-        if pos.y() <= RULER_HEIGHT and pos.x() >= HEADER_WIDTH:
-            self._scrubbing_ruler = True
-            new_time = max(0.0, (pos.x() - HEADER_WIDTH) / self.pps)
-            self.set_playhead_time(new_time)
-            self.playhead_moved.emit(self.playhead_time)
+
+        # 1. Clic sur le playhead (n'importe où sur sa hauteur) ou sur la règle
+        if self._is_near_playhead(pos) or (
+            pos.y() <= RULER_HEIGHT and pos.x() >= HEADER_WIDTH
+        ):
+            self._scrubbing_playhead = True
+            self._scrub_to_scene_x(pos.x())
             event.accept()
             return
+
+        # 2. Sélection d'une piste dans l'en-tête à gauche
+        if 0.0 <= pos.x() <= HEADER_WIDTH and pos.y() > RULER_HEIGHT:
+            raw_idx = math.floor((pos.y() - RULER_HEIGHT) / TRACK_HEIGHT)
+            if 0 <= raw_idx < len(self.tracks):
+                self.selected_track_index = raw_idx
+                self.invalidate(
+                    self.sceneRect(), QGraphicsScene.SceneLayer.BackgroundLayer
+                )
+                self.update()
+                event.accept()
+                return
+
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._scrubbing_ruler:
-            pos = event.scenePos()
-            new_time = max(0.0, (pos.x() - HEADER_WIDTH) / self.pps)
-            self.set_playhead_time(new_time)
-            self.playhead_moved.emit(self.playhead_time)
+        if getattr(self, "_scrubbing_playhead", False):
+            self._scrub_to_scene_x(event.scenePos().x())
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if self._scrubbing_ruler:
-            self._scrubbing_ruler = False
+        if getattr(self, "_scrubbing_playhead", False):
+            self._scrubbing_playhead = False
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -215,3 +320,46 @@ class TimelineScene(QGraphicsScene):
             self.setSceneRect(0, 0, width, height)
             self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.BackgroundLayer)
             self.update()
+
+    def remove_track(self, track_index: int | None = None) -> bool:
+        """Supprime une piste (sélectionnée, ciblée, ou la dernière piste ajoutée)."""
+        if len(self.tracks) <= 1:
+            return False
+
+        if track_index is None:
+            track_index = self.selected_track_index
+
+        if track_index is None or not (0 <= track_index < len(self.tracks)):
+            # Par défaut, retire la dernière piste audio si présente, sinon la dernière piste vidéo
+            audio_indices = [i for i, t in enumerate(self.tracks) if t.get("type") == "audio"]
+            track_index = audio_indices[-1] if audio_indices else len(self.tracks) - 1
+
+        self.tracks.pop(track_index)
+
+        kept_items: list[ClipItem] = []
+        for item in self.clip_items:
+            c_track = int(item.clip_data.get("track_index", 0))
+            if c_track == track_index:
+                if item.isSelected():
+                    item.setSelected(False)
+                self.removeItem(item)
+            else:
+                if c_track > track_index:
+                    item.clip_data["track_index"] = c_track - 1
+                kept_items.append(item)
+
+        self.clip_items = kept_items
+
+        if self.selected_track_index is not None:
+            if not self.tracks:
+                self.selected_track_index = None
+            elif self.selected_track_index >= len(self.tracks):
+                self.selected_track_index = len(self.tracks) - 1
+
+        for item in self.clip_items:
+            item.update_geometry(self.pps, self.tracks)
+
+        self._update_scene_rect()
+        self.clip_selected.emit(None)
+        self.timeline_changed.emit()
+        return True

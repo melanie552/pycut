@@ -10,7 +10,7 @@ from src.ui.components.timeline_scene import (
 
 
 class TimelineView(QGraphicsView):
-    """Vue graphique acceptant le drop de médias et la suppression au clavier."""
+    """Vue graphique acceptant le drop de médias, la coupe (C) et la suppression au clavier."""
 
     media_dropped = pyqtSignal(str, int, float)
 
@@ -64,9 +64,18 @@ class TimelineView(QGraphicsView):
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.scene().remove_selected_clip()
+        elif event.key() == Qt.Key.Key_C and not (
+            event.modifiers()
+            & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier
+                | Qt.KeyboardModifier.MetaModifier
+            )
+        ):
+            self.scene().split_at()
         else:
             super().keyPressEvent(event)
-            
+
     def scrollContentsBy(self, dx: int, dy: int):
         super().scrollContentsBy(dx, dy)
         scene: TimelineScene = self.scene()

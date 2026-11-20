@@ -117,6 +117,22 @@ class EditorView(QWidget):
 
         main_layout.addWidget(self.timeline_widget, stretch=2)
 
+    @staticmethod
+    def _clip_media_offset_sec(clip: dict, timeline_time_sec: float) -> float:
+        in_point = float(clip.get("in_point", 0.0))
+        duration = float(clip["duration"])
+        rel = max(0.0, float(timeline_time_sec) - float(clip["start_time"]))
+        clamped_rel = min(rel, duration)
+        return in_point + clamped_rel
+
+    def _activate_clip_at(self, clip: dict, timeline_time_sec: float, auto_play: bool):
+        self._active_timeline_clip = clip
+        media_sec = self._clip_media_offset_sec(clip, timeline_time_sec)
+        self.player_widget.load_video(
+            clip["file_path"], seek_ms=int(round(media_sec * 1000)), auto_play=auto_play
+        )
+        self.player_widget.clock.seek(media_sec)
+
     def _preview_media_file(self, file_path: str):
         self._active_timeline_clip = None
         self.player_widget.load_video(file_path, seek_ms=0, auto_play=True)
@@ -124,22 +140,25 @@ class EditorView(QWidget):
     def _on_timeline_clip_selected(self, clip_data: dict | None):
         if clip_data and clip_data.get("file_path"):
             self._active_timeline_clip = clip_data
-            self.timeline_widget.set_playhead_from_player(clip_data["start_time"])
+            start_t = float(clip_data["start_time"])
+            end_t = start_t + float(clip_data["duration"])
+            playhead_t = self.timeline_widget.get_playhead_time()
+            if not (start_t <= playhead_t <= end_t):
+                self.timeline_widget.set_playhead_from_player(start_t)
+                playhead_t = start_t
+            media_sec = self._clip_media_offset_sec(clip_data, playhead_t)
             self.player_widget.load_video(
-                clip_data["file_path"], seek_ms=0, auto_play=False
+                clip_data["file_path"],
+                seek_ms=int(round(media_sec * 1000)),
+                auto_play=False,
             )
 
     def _on_timeline_scrubbed(self, time_sec: float):
         clip = self.timeline_widget.get_clip_at(time_sec)
         if clip:
-            self._active_timeline_clip = clip
-            offset_ms = max(0, int((time_sec - clip["start_time"]) * 1000))
-            self.player_widget.load_video(
-                clip["file_path"],
-                seek_ms=offset_ms,
-                auto_play=self.player_widget.is_playing(),
+            self._activate_clip_at(
+                clip, time_sec, auto_play=self.player_widget.is_playing()
             )
-            self.player_widget.clock.seek(offset_ms / 1000.0)
         else:
             self._active_timeline_clip = None
             self.player_widget.clock.seek(time_sec)
@@ -152,15 +171,9 @@ class EditorView(QWidget):
         t = self.timeline_widget.get_playhead_time()
         clip = self.timeline_widget.get_clip_at(t)
         if clip:
-            self._active_timeline_clip = clip
-            offset_ms = max(0, int((t - clip["start_time"]) * 1000))
-            self.player_widget.load_video(
-                clip["file_path"], seek_ms=offset_ms, auto_play=True
-            )
-            self.player_widget.clock.seek(offset_ms / 1000.0)
+            self._activate_clip_at(clip, t, auto_play=True)
             return
 
-        # Zone vide (avant, entre deux clips ou après la fin) : écran noir piloté par MasterClock
         self._active_timeline_clip = None
         self.player_widget.clock.seek(t)
         self.player_widget.show_black_screen(keep_playing=True)
@@ -173,12 +186,7 @@ class EditorView(QWidget):
 
             clip = self.timeline_widget.get_clip_at(next_t)
             if clip:
-                self._active_timeline_clip = clip
-                offset_ms = max(0, int((next_t - clip["start_time"]) * 1000))
-                self.player_widget.load_video(
-                    clip["file_path"], seek_ms=offset_ms, auto_play=True
-                )
-                self.player_widget.clock.seek(offset_ms / 1000.0)
+                self._activate_clip_at(clip, next_t, auto_play=True)
             return
 
         # Cas 2 : lecture d'un clip actif
@@ -192,8 +200,13 @@ class EditorView(QWidget):
 
         clip = self._active_timeline_clip
         pos_sec = position_ms / 1000.0
-        clip_end = clip["start_time"] + clip["duration"]
-        timeline_pos = clip["start_time"] + pos_sec
+        in_point = float(clip.get("in_point", 0.0))
+        duration = float(clip["duration"])
+        clip_start = float(clip["start_time"])
+        clip_end = clip_start + duration
+
+        played_in_clip = max(0.0, pos_sec - in_point)
+        timeline_pos = clip_start + played_in_clip
 
         reached_clip_end = timeline_pos >= clip_end - 0.02
         reached_media_end = duration_ms > 0 and position_ms >= duration_ms - 40
@@ -202,24 +215,19 @@ class EditorView(QWidget):
             self.timeline_widget.set_playhead_from_player(timeline_pos)
             return
 
-        end_time = clip_end
-        self.timeline_widget.set_playhead_from_player(end_time)
+        self.timeline_widget.set_playhead_from_player(clip_end)
 
-        next_clip = self.timeline_widget.get_next_clip_after(end_time)
+        next_clip = self.timeline_widget.get_next_clip_after(clip_end)
         if next_clip and next_clip["id"] != clip["id"]:
-            if next_clip["start_time"] <= end_time + 0.05:
-                self._active_timeline_clip = next_clip
-                self.player_widget.load_video(
-                    next_clip["file_path"], seek_ms=0, auto_play=True
-                )
-                self.player_widget.clock.seek(0.0)
+            if next_clip["start_time"] <= clip_end + 0.05:
+                self._activate_clip_at(next_clip, next_clip["start_time"], auto_play=True)
             else:
                 self._active_timeline_clip = None
-                self.player_widget.clock.seek(end_time)
+                self.player_widget.clock.seek(clip_end)
                 self.player_widget.show_black_screen(keep_playing=True)
         else:
             self._active_timeline_clip = None
-            self.player_widget.clock.seek(end_time)
+            self.player_widget.clock.seek(clip_end)
             self.player_widget.show_black_screen(keep_playing=False)
 
     def _load_existing_project(self):
