@@ -1,8 +1,6 @@
 from pathlib import Path
-
-from PyQt6.QtGui import QIcon
 from PyQt6.QtCore import QSize
-
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -14,6 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from src.data import create_project, get_project_by_path, update_project
 from src.data.project_file import (
     default_project_data,
     generate_thumbnail,
@@ -22,21 +21,22 @@ from src.data.project_file import (
     save_project_file,
     thumbnail_file_path,
 )
-from src.data import create_project, get_project_by_path, update_project
 from src.ui.components.media_panel import MediaPanelWidget
 from src.ui.components.player_widget import PlayerWidget
+from src.ui.components.timeline_widget import TimelineWidget
 
 
 class EditorView(QWidget):
+    """Vue principale d'édition regroupant ressources, lecteur et timeline."""
 
     def __init__(self, on_back_home_callback, file_path: str | None = None):
         super().__init__()
         self.on_back_home_callback = on_back_home_callback
 
-        # État du projet en cours d'édition
         self.file_path = file_path
         self.project_id = None
         self.project_name = "Projet_sans_nom"
+        self._active_timeline_clip: dict | None = None
 
         self._init_ui()
         self._load_existing_project()
@@ -45,10 +45,9 @@ class EditorView(QWidget):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(10, 10, 10, 10)
 
-        # Barre de navigation
         top_bar = QHBoxLayout()
-        ROOT_DIR = Path(__file__).resolve().parents[4]  
-        image_path = ROOT_DIR / "images" / "fleche-retour.png"
+        root_dir = Path(__file__).resolve().parents[4]
+        image_path = root_dir / "images" / "fleche-retour.png"
 
         icon_retour = QIcon(str(image_path))
         btn_back = QPushButton(" Projets")
@@ -76,21 +75,16 @@ class EditorView(QWidget):
         top_bar.addWidget(btn_save)
         main_layout.addLayout(top_bar)
 
-        # Zone centrale (3 colonnes)
         center_layout = QHBoxLayout()
 
-        # Panneau gauche : ressources (drag & drop + import)
         self.media_panel = MediaPanelWidget()
         center_layout.addWidget(self.media_panel, stretch=1)
 
-        # Panneau centre : lecteur vidéo
         self.player_widget = PlayerWidget()
         center_layout.addWidget(self.player_widget, stretch=3)
 
-        # Double-clic sur une ressource -> chargée dans le lecteur
-        self.media_panel.media_selected.connect(self.player_widget.load_video)
+        self.media_panel.media_selected.connect(self._preview_media_file)
 
-        # Panneau droit : effets
         panel_right = QFrame()
         panel_right.setStyleSheet(
             "background-color: #2D1B4E; border-radius: 8px; padding: 8px;"
@@ -104,22 +98,121 @@ class EditorView(QWidget):
 
         main_layout.addLayout(center_layout, stretch=3)
 
-        # Zone basse : timeline
-        panel_timeline = QFrame()
-        panel_timeline.setStyleSheet(
-            "background-color: #25133E; border-radius: 8px; padding: 8px;"
+        self.timeline_widget = TimelineWidget()
+        self.timeline_widget.media_imported_by_drop.connect(
+            lambda path: self.media_panel.add_media_files([path])
         )
-        layout_timeline = QVBoxLayout(panel_timeline)
-        layout_timeline.addWidget(
-            QLabel("Timeline Multipistes", styleSheet="color: #E0B0FF; font-weight: bold;")
+        self.timeline_widget.clip_selected.connect(self._on_timeline_clip_selected)
+        self.timeline_widget.playhead_changed.connect(self._on_timeline_scrubbed)
+
+        self.player_widget.playback_tick.connect(self._on_player_tick)
+        self.player_widget.play_requested.connect(self._start_timeline_playback)
+
+        main_layout.addWidget(self.timeline_widget, stretch=2)
+
+    def _preview_media_file(self, file_path: str):
+        self._active_timeline_clip = None
+        self.player_widget.load_video(file_path, seek_ms=0, auto_play=True)
+
+    def _on_timeline_clip_selected(self, clip_data: dict | None):
+        if clip_data and clip_data.get("file_path"):
+            self._active_timeline_clip = clip_data
+            self.timeline_widget.set_playhead_from_player(clip_data["start_time"])
+            self.player_widget.load_video(
+                clip_data["file_path"], seek_ms=0, auto_play=False
+            )
+
+    def _on_timeline_scrubbed(self, time_sec: float):
+        clip = self.timeline_widget.get_clip_at(time_sec)
+        if clip:
+            self._active_timeline_clip = clip
+            offset_ms = int((time_sec - clip["start_time"]) * 1000)
+            self.player_widget.load_video(
+                clip["file_path"],
+                seek_ms=max(0, offset_ms),
+                auto_play=self.player_widget.is_playing(),
+            )
+        else:
+            self._active_timeline_clip = None
+            self.player_widget.show_black_screen(
+                keep_playing=self.player_widget.is_playing()
+            )
+
+    def _start_timeline_playback(self):
+        """Démarre la lecture du montage depuis la position actuelle de la tête de lecture."""
+        t = self.timeline_widget.get_playhead_time()
+        clip = self.timeline_widget.get_clip_at(t)
+        if clip:
+            self._active_timeline_clip = clip
+            offset_ms = max(0, int((t - clip["start_time"]) * 1000))
+            self.player_widget.load_video(
+                clip["file_path"], seek_ms=offset_ms, auto_play=True
+            )
+            return
+
+        # Hors clip (avant, entre deux clips ou après la fin) : la timeline avance en écran noir
+        self._active_timeline_clip = None
+        self.player_widget.show_black_screen(keep_playing=True)
+
+    def _on_player_tick(self, position_ms: int, duration_ms: int):
+        # Cas 1 : avance de la tête de lecture sur une zone vide (écran noir)
+        if position_ms < 0:
+            next_t = self.timeline_widget.get_playhead_time() + 0.05
+            self.timeline_widget.set_playhead_from_player(next_t)
+
+            clip = self.timeline_widget.get_clip_at(next_t)
+            if clip:
+                self._active_timeline_clip = clip
+                offset_ms = max(0, int((next_t - clip["start_time"]) * 1000))
+                self.player_widget.load_video(
+                    clip["file_path"], seek_ms=offset_ms, auto_play=True
+                )
+            return
+
+        # Cas 2 : lecture normale d'un clip
+        if self._active_timeline_clip is None:
+            current_t = self.timeline_widget.get_playhead_time()
+            clip = self.timeline_widget.get_clip_at(current_t)
+            if clip and clip["file_path"] == self.player_widget.video_path:
+                self._active_timeline_clip = clip
+            else:
+                return
+
+        clip = self._active_timeline_clip
+        pos_sec = position_ms / 1000.0
+        clip_end = clip["start_time"] + clip["duration"]
+        timeline_pos = clip["start_time"] + pos_sec
+
+        reached_clip_end = timeline_pos >= clip_end - 0.02
+        reached_media_end = duration_ms > 0 and position_ms >= duration_ms - 50
+
+        if not reached_clip_end and not reached_media_end:
+            self.timeline_widget.set_playhead_from_player(timeline_pos)
+            return
+
+        end_time = (
+            min(clip_end, clip["start_time"] + (duration_ms / 1000.0))
+            if duration_ms > 0
+            else clip_end
         )
-        layout_timeline.addStretch()
-        main_layout.addWidget(panel_timeline, stretch=2)
+        self.timeline_widget.set_playhead_from_player(end_time)
+
+        next_clip = self.timeline_widget.get_next_clip_after(end_time)
+        if next_clip and next_clip["id"] != clip["id"]:
+            if next_clip["start_time"] <= end_time + 0.05:
+                self._active_timeline_clip = next_clip
+                self.player_widget.load_video(
+                    next_clip["file_path"], seek_ms=0, auto_play=True
+                )
+            else:
+                # Trou entre deux clips : écran noir silencieux jusqu'au prochain clip
+                self._active_timeline_clip = None
+                self.player_widget.show_black_screen(keep_playing=True)
+        else:
+            self._active_timeline_clip = None
+            self.player_widget.show_black_screen(keep_playing=False)
 
     def _load_existing_project(self):
-        """Si on arrive avec un file_path (double-clic sur l'accueil), on
-        retrouve son id en base et on recharge le contenu du .pycut :
-        vidéo en cours, médias importés."""
         if not self.file_path:
             return
 
@@ -135,36 +228,42 @@ class EditorView(QWidget):
         if media_files:
             self.media_panel.add_media_files(media_files)
 
+        tracks = data.get("tracks") or []
+        clips = data.get("clips") or []
+        if tracks or clips:
+            self.timeline_widget.load_state(tracks, clips)
+
         video_path = data.get("video_path")
         if video_path:
-            self.player_widget.load_video(video_path)
+            self.player_widget.load_video(video_path, seek_ms=0, auto_play=False)
 
     def _save_project(self):
-        # Premier enregistrement : on demande un nom
         if self.file_path is None:
             name, ok = QInputDialog.getText(
                 self, "Enregistrer le projet", "Nom du projet :"
             )
             if not ok or not name.strip():
-                return  # annulé
+                return
             self.project_name = name.strip()
             self.file_path = project_file_path(self.project_name)
             self.file_title.setText(self.project_name)
 
-        # Écriture du contenu du montage dans le fichier .pycut
+        tracks, clips, total_duration = self.timeline_widget.export_state()
+
         data = default_project_data(self.project_name)
         data["video_path"] = self.player_widget.video_path
         data["media_files"] = self.media_panel.get_media_paths()
+        data["tracks"] = tracks
+        data["clips"] = clips
+        data["duration"] = total_duration
         save_project_file(self.file_path, data)
 
-        # Vignette de couverture : 1re frame de la vidéo en cours (s'il y en a une)
         thumbnail_path = None
         if self.player_widget.video_path:
             candidate = thumbnail_file_path(self.file_path)
             if generate_thumbnail(self.player_widget.video_path, candidate):
                 thumbnail_path = str(candidate)
 
-        # Mise à jour du registre SQLite (pour l'écran d'accueil)
         if self.project_id is None:
             project = create_project(
                 name=self.project_name,
@@ -183,5 +282,4 @@ class EditorView(QWidget):
         QMessageBox.information(self, "PyCut", "Projet enregistré.")
 
     def cleanup(self):
-        """À appeler juste avant que la fenêtre principale détruise cette vue."""
         self.player_widget.stop_and_release()
