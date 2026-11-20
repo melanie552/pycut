@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QSlider,
     QVBoxLayout,
     QWidget,
+    QComboBox
 )
 
 from src.playback.audio_mixer_stream import AudioMixerStream
@@ -161,6 +162,19 @@ class PlayerWidget(QWidget):
         self.lbl_time = QLabel("00:00 / 00:00")
         self.lbl_time.setStyleSheet("color: #E0B0FF; font-weight: bold;")
 
+        self.combo_speed = QComboBox()
+        self._speed_values = [0.25, 0.5, 1.0, 1.5, 2.0, 5.0]
+        for sp in self._speed_values:
+            label = f"{sp:g}x"
+            self.combo_speed.addItem(label, sp)
+        self.combo_speed.setCurrentIndex(2)  # 1x par défaut
+        self.combo_speed.setToolTip("Vitesse de lecture")
+        self.combo_speed.setStyleSheet(
+            "background-color: #3A1F5D; color: #E0B0FF; border-radius: 4px;"
+            " padding: 4px 8px; font-weight: bold;"
+        )
+        controls_layout.addWidget(self.combo_speed)
+
         controls_layout.addWidget(self.btn_import)
         controls_layout.addWidget(self.btn_frame_backward)
         controls_layout.addWidget(self.btn_rewind)
@@ -215,6 +229,21 @@ class PlayerWidget(QWidget):
         self.slider.sliderReleased.connect(self._on_slider_released)
         self.slider.sliderMoved.connect(self.set_position)
         self.decoder.frame_ready.connect(self._on_still_frame)
+        self.combo_speed.currentIndexChanged.connect(self._on_speed_combo_changed)
+
+    def _on_speed_combo_changed(self, index: int):
+        speed = self.combo_speed.itemData(index)
+        if speed is not None:
+            self.set_playback_speed(float(speed))
+
+    def set_playback_speed(self, speed: float):
+        speed = float(speed)
+        if speed <= 0:
+            return
+        self.clock.set_speed(speed)
+        self.audio_stream.set_speed(speed)
+        if self.is_playing() and not self._in_black_screen:
+            self.audio_stream.play()
 
     def _display_image(self, image: QImage | None, smooth: bool = False):
         self.video_surface.set_image(image, smooth)
@@ -285,11 +314,12 @@ class PlayerWidget(QWidget):
 
     def _start_playback(self):
         self.decoder.set_playing(True)
+        self.audio_stream.set_speed(self.clock.speed)
         self.audio_stream.play()
         self.clock.start()
         self._tick_timer.start()
         self._apply_icon(self.btn_play, "pause.png")
-
+        
     def is_playing(self) -> bool:
         return self.clock.is_running
 
