@@ -46,8 +46,15 @@ class EditorView(QWidget):
         main_layout.setContentsMargins(10, 10, 10, 10)
 
         top_bar = QHBoxLayout()
-        root_dir = Path(__file__).resolve().parents[4]
-        image_path = root_dir / "images" / "fleche-retour.png"
+        here = Path(__file__).resolve()
+        image_path = next(
+            (
+                c / "fleche-retour.png"
+                for c in (here.parents[4] / "images", here.parents[3] / "images")
+                if (c / "fleche-retour.png").exists()
+            ),
+            here.parents[4] / "images" / "fleche-retour.png",
+        )
 
         icon_retour = QIcon(str(image_path))
         btn_back = QPushButton(" Projets")
@@ -126,14 +133,16 @@ class EditorView(QWidget):
         clip = self.timeline_widget.get_clip_at(time_sec)
         if clip:
             self._active_timeline_clip = clip
-            offset_ms = int((time_sec - clip["start_time"]) * 1000)
+            offset_ms = max(0, int((time_sec - clip["start_time"]) * 1000))
             self.player_widget.load_video(
                 clip["file_path"],
-                seek_ms=max(0, offset_ms),
+                seek_ms=offset_ms,
                 auto_play=self.player_widget.is_playing(),
             )
+            self.player_widget.clock.seek(offset_ms / 1000.0)
         else:
             self._active_timeline_clip = None
+            self.player_widget.clock.seek(time_sec)
             self.player_widget.show_black_screen(
                 keep_playing=self.player_widget.is_playing()
             )
@@ -148,16 +157,18 @@ class EditorView(QWidget):
             self.player_widget.load_video(
                 clip["file_path"], seek_ms=offset_ms, auto_play=True
             )
+            self.player_widget.clock.seek(offset_ms / 1000.0)
             return
 
-        # Hors clip (avant, entre deux clips ou après la fin) : la timeline avance en écran noir
+        # Zone vide (avant, entre deux clips ou après la fin) : écran noir piloté par MasterClock
         self._active_timeline_clip = None
+        self.player_widget.clock.seek(t)
         self.player_widget.show_black_screen(keep_playing=True)
 
     def _on_player_tick(self, position_ms: int, duration_ms: int):
-        # Cas 1 : avance de la tête de lecture sur une zone vide (écran noir)
+        # Cas 1 : écran noir -> MasterClock porte directement le temps de la timeline
         if position_ms < 0:
-            next_t = self.timeline_widget.get_playhead_time() + 0.05
+            next_t = self.player_widget.clock.current_time()
             self.timeline_widget.set_playhead_from_player(next_t)
 
             clip = self.timeline_widget.get_clip_at(next_t)
@@ -167,9 +178,10 @@ class EditorView(QWidget):
                 self.player_widget.load_video(
                     clip["file_path"], seek_ms=offset_ms, auto_play=True
                 )
+                self.player_widget.clock.seek(offset_ms / 1000.0)
             return
 
-        # Cas 2 : lecture normale d'un clip
+        # Cas 2 : lecture d'un clip actif
         if self._active_timeline_clip is None:
             current_t = self.timeline_widget.get_playhead_time()
             clip = self.timeline_widget.get_clip_at(current_t)
@@ -184,17 +196,13 @@ class EditorView(QWidget):
         timeline_pos = clip["start_time"] + pos_sec
 
         reached_clip_end = timeline_pos >= clip_end - 0.02
-        reached_media_end = duration_ms > 0 and position_ms >= duration_ms - 50
+        reached_media_end = duration_ms > 0 and position_ms >= duration_ms - 40
 
         if not reached_clip_end and not reached_media_end:
             self.timeline_widget.set_playhead_from_player(timeline_pos)
             return
 
-        end_time = (
-            min(clip_end, clip["start_time"] + (duration_ms / 1000.0))
-            if duration_ms > 0
-            else clip_end
-        )
+        end_time = clip_end
         self.timeline_widget.set_playhead_from_player(end_time)
 
         next_clip = self.timeline_widget.get_next_clip_after(end_time)
@@ -204,12 +212,14 @@ class EditorView(QWidget):
                 self.player_widget.load_video(
                     next_clip["file_path"], seek_ms=0, auto_play=True
                 )
+                self.player_widget.clock.seek(0.0)
             else:
-                # Trou entre deux clips : écran noir silencieux jusqu'au prochain clip
                 self._active_timeline_clip = None
+                self.player_widget.clock.seek(end_time)
                 self.player_widget.show_black_screen(keep_playing=True)
         else:
             self._active_timeline_clip = None
+            self.player_widget.clock.seek(end_time)
             self.player_widget.show_black_screen(keep_playing=False)
 
     def _load_existing_project(self):

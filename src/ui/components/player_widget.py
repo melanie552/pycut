@@ -1,8 +1,6 @@
 from pathlib import Path
-from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QIcon
-from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PyQt6.QtMultimediaWidgets import QVideoWidget
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QIcon, QImage, QPainter
 from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -13,62 +11,116 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from src.playback.audio_mixer_stream import AudioMixerStream
+from src.playback.master_clock import MasterClock
+from src.playback.video_decoder import VideoDecoder
 from src.ui.components.hold_button import HoldButton
 
-ICONS_DIR = Path(__file__).resolve().parents[4] / "images"
+_HERE = Path(__file__).resolve()
+
+
+def _find_icons_dir() -> Path:
+    for cand in (
+        _HERE.parents[4] / "images",
+        _HERE.parents[3] / "images",
+        _HERE.parents[3] / "assets" / "icons",
+    ):
+        if cand.is_dir():
+            return cand
+    return _HERE.parents[4] / "images"
+
+
+ICONS_DIR = _find_icons_dir()
+_FALLBACK_GLYPHS = {
+    "play.png": "▶",
+    "pause.png": "⏸",
+    "avance-rapide.png": "⏩",
+    "retour-rapide.png": "⏪",
+    "avance-frame.png": "⏭",
+    "retour-frame.png": "⏮",
+}
+
+
+class VideoSurface(QWidget):
+    """Affiche directement la QImage décodée (sans QPixmap ni copie de mise à l'échelle)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._image: QImage | None = None
+        self._smooth = True
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+
+    def set_image(self, image: QImage | None, smooth: bool = False):
+        self._image = image
+        self._smooth = smooth
+        self.update()
+
+    def has_image(self) -> bool:
+        return self._image is not None
+
+    def paintEvent(self, event):
+        if self._image is None or self._image.isNull():
+            return
+        iw, ih = self._image.width(), self._image.height()
+        ww, wh = self.width(), self.height()
+        if iw <= 0 or ih <= 0 or ww <= 0 or wh <= 0:
+            return
+        scale = min(ww / iw, wh / ih)
+        w, h = int(iw * scale), int(ih * scale)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._smooth)
+        painter.drawImage(
+            self.rect().adjusted((ww - w) // 2, (wh - h) // 2, -(ww - w + 1) // 2, -(wh - h + 1) // 2),
+            self._image,
+        )
+        painter.end()
 
 
 class PlayerWidget(QWidget):
-    """Lecteur vidéo et audio basé sur QtMultimedia."""
+    """Lecteur contrôlé par horloge maître (MasterClock + VideoDecoder + AudioMixerStream)."""
 
+    # Émet (position_ms, duration_ms) ou (-1, 0) lors d'un tick d'horloge maître
     playback_tick = pyqtSignal(int, int)
     play_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.video_path: str | None = None
-        self._pending_seek_ms: int | None = None
-        self._pending_autoplay: bool = True
+        self._duration_ms: int = 0
+        self._in_black_screen: bool = False
+        self._scrubbing_slider: bool = False
 
-        self.media_player = QMediaPlayer()
-        self.audio_output = QAudioOutput()
-        self.audio_output.setVolume(1.0)
-        self.audio_output.setMuted(False)
-        self.media_player.setAudioOutput(self.audio_output)
+        self.clock = MasterClock()
+        self.decoder = VideoDecoder(parent=self)
+        self.audio_stream = AudioMixerStream(self)
+        self.clock.attach_audio(self.audio_stream)
+        self._last_slider_ms = -1
+        self._last_label_sec = -1
 
-        self.media_player.errorOccurred.connect(
-            lambda err, msg: print(f"[QMediaPlayer error] {err}: {msg}")
-        )
-        self.audio_output.deviceChanged.connect(
-            lambda: print("[QAudioOutput] device changed:", self.audio_output.device().description())
-        )
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._tick_timer.setInterval(8)  # sondage léger : n'affiche que les nouvelles frames
+        self._tick_timer.timeout.connect(self._on_tick)
 
         self._init_ui()
         self._connect_signals()
-
-        self._timeline_timer = QTimer(self)
-        self._timeline_timer.setInterval(50)
-        self._timeline_timer.timeout.connect(self._on_gap_timer_tick)
-        self._gap_playing = False
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        # Conteneur noir pour garantir un écran noir net quand video_widget est masqué
-        video_container = QWidget()
-        video_container.setStyleSheet(
+        # Conteneur noir pour garantir un écran noir net sans résidu de frame
+        self.video_container = QWidget()
+        self.video_container.setStyleSheet(
             "background-color: #000000; border-radius: 8px;"
         )
-        video_layout = QVBoxLayout(video_container)
+        video_layout = QVBoxLayout(self.video_container)
         video_layout.setContentsMargins(0, 0, 0, 0)
 
-        self.video_widget = QVideoWidget()
-        self.video_widget.setStyleSheet("background-color: #000000;")
-        self.media_player.setVideoOutput(self.video_widget)
-        video_layout.addWidget(self.video_widget)
+        self.video_surface = VideoSurface()
+        video_layout.addWidget(self.video_surface)
 
-        layout.addWidget(video_container, stretch=4)
+        layout.addWidget(self.video_container, stretch=4)
 
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
@@ -120,24 +172,35 @@ class PlayerWidget(QWidget):
 
         layout.addLayout(controls_layout)
 
+    def _apply_icon(self, btn: QPushButton, icon_name: str):
+        path = ICONS_DIR / icon_name
+        if path.exists():
+            btn.setIcon(QIcon(str(path)))
+            btn.setText("")
+        else:
+            btn.setIcon(QIcon())
+            btn.setText(_FALLBACK_GLYPHS.get(icon_name, "?"))
+
     def _make_icon_button(self, icon_name: str) -> QPushButton:
         btn = QPushButton()
         btn.setFixedSize(30, 30)
-        btn.setIcon(QIcon(str(ICONS_DIR / icon_name)))
         btn.setIconSize(QSize(18, 18))
         btn.setStyleSheet(
-            "background-color: #3A1F5D; border-radius: 4px; border: none;"
+            "background-color: #3A1F5D; color: #E0B0FF; border-radius: 4px;"
+            " border: none;"
         )
+        self._apply_icon(btn, icon_name)
         return btn
 
     def _make_hold_button(self, icon_name: str) -> HoldButton:
         btn = HoldButton()
         btn.setFixedSize(30, 30)
-        btn.setIcon(QIcon(str(ICONS_DIR / icon_name)))
         btn.setIconSize(QSize(18, 18))
         btn.setStyleSheet(
-            "background-color: #3A1F5D; border-radius: 4px; border: none;"
+            "background-color: #3A1F5D; color: #E0B0FF; border-radius: 4px;"
+            " border: none;"
         )
+        self._apply_icon(btn, icon_name)
         return btn
 
     def _connect_signals(self):
@@ -148,24 +211,48 @@ class PlayerWidget(QWidget):
         self.btn_frame_forward.clicked.connect(self.frame_forward)
         self.btn_frame_backward.clicked.connect(self.frame_backward)
 
-        self.media_player.positionChanged.connect(self._on_position_changed)
-        self.media_player.durationChanged.connect(self._on_duration_changed)
-        self.media_player.mediaStatusChanged.connect(self._on_media_status_changed)
-
+        self.slider.sliderPressed.connect(self._on_slider_pressed)
+        self.slider.sliderReleased.connect(self._on_slider_released)
         self.slider.sliderMoved.connect(self.set_position)
+        self.decoder.frame_ready.connect(self._on_still_frame)
+
+    def _display_image(self, image: QImage | None, smooth: bool = False):
+        self.video_surface.set_image(image, smooth)
+
+    def _on_still_frame(self):
+        """Image fixe décodée (pause / scrub) : affichage immédiat."""
+        if self._in_black_screen or self.clock.is_running:
+            return
+        img = self.decoder.get_frame(self.clock.current_time())
+        if img is not None:
+            self._display_image(img, smooth=True)
 
     def open_file(self):
         file_name, _ = QFileDialog.getOpenFileName(
             self, "Sélectionner une vidéo", "", "Vidéos (*.mp4 *.avi *.mov *.mkv)"
         )
         if file_name:
-            self.load_video(file_name)
+            self.load_video(file_name, seek_ms=0, auto_play=True)
+
+    def show_black_screen(self, keep_playing: bool = False):
+        """Affiche un écran noir net et coupe l'audio actif."""
+        self._in_black_screen = True
+        self._display_image(None)
+        self.decoder.set_playing(False)
+        self.audio_stream.pause()
+
+        if keep_playing:
+            self.clock.start()
+            self._tick_timer.start()
+            self._apply_icon(self.btn_play, "pause.png")
+        else:
+            self.clock.pause()
+            self._tick_timer.stop()
+            self._apply_icon(self.btn_play, "play.png")
 
     def load_video(self, file_path: str, seek_ms: int = 0, auto_play: bool = True):
-        """Charge ou réutilise la vidéo, réactive l'audio et se place à seek_ms."""
-        self.stop_gap_playback()
-        self.audio_output.setMuted(False)
-        self.video_widget.show()
+        """Charge ou réutilise la vidéo, positionne à `seek_ms` et met à jour l'état."""
+        self._in_black_screen = False
 
         self.btn_play.setEnabled(True)
         self.btn_rewind.setEnabled(True)
@@ -173,150 +260,125 @@ class PlayerWidget(QWidget):
         self.btn_frame_forward.setEnabled(True)
         self.btn_frame_backward.setEnabled(True)
 
-        same_source = (
-            self.video_path == file_path and self.media_player.source().isValid()
-        )
-        self._pending_autoplay = auto_play
+        same_source = self.video_path == file_path and self.decoder.path == file_path
+        seek_sec = max(0.0, seek_ms / 1000.0)
 
-        if same_source:
-            self._pending_seek_ms = None
-            target_ms = max(0, seek_ms)
-            if abs(self.media_player.position() - target_ms) > 80:
-                self.media_player.setPosition(target_ms)
+        self.clock.pause()
+        self.audio_stream.pause()
+        if not same_source:
+            self.decoder.open(file_path)
+            self.video_path = file_path
+            self._duration_ms = int(round(self.decoder.duration * 1000))
+            self.slider.setRange(0, self._duration_ms)
+            self.audio_stream.load_source(file_path, seek_sec=seek_sec)
 
-            if auto_play:
-                if (
-                    self.media_player.playbackState()
-                    != QMediaPlayer.PlaybackState.PlayingState
-                ):
-                    self.media_player.play()
-                self.btn_play.setIcon(QIcon(str(ICONS_DIR / "pause.png")))
-            else:
-                if (
-                    self.media_player.playbackState()
-                    != QMediaPlayer.PlaybackState.PausedState
-                ):
-                    self.media_player.pause()
-                self.btn_play.setIcon(QIcon(str(ICONS_DIR / "play.png")))
-            return
+        self.clock.seek(seek_sec)  # recale aussi l'audio
+        self.decoder.seek(seek_sec)
+        self._update_time_label(int(round(seek_sec * 1000)), self._duration_ms)
 
-        self.video_path = file_path
-        self._pending_seek_ms = max(0, seek_ms) if seek_ms > 0 else None
-        self.media_player.setSource(QUrl.fromLocalFile(file_path))
-        self.btn_play.setIcon(
-            QIcon(str(ICONS_DIR / ("pause.png" if auto_play else "play.png")))
-        )
+        if auto_play:
+            self._start_playback()
+        else:
+            self.decoder.set_playing(False)
+            self._tick_timer.stop()
+            self._apply_icon(self.btn_play, "play.png")
 
-    def _on_media_status_changed(self, status):
-        if status in (
-            QMediaPlayer.MediaStatus.LoadedMedia,
-            QMediaPlayer.MediaStatus.BufferedMedia,
-        ):
-            if self._pending_seek_ms is not None:
-                target = self._pending_seek_ms
-                self._pending_seek_ms = None
-                self.media_player.setPosition(target)
-
-            if self._pending_autoplay and not self._gap_playing:
-                self.media_player.play()
-                self.btn_play.setIcon(QIcon(str(ICONS_DIR / "pause.png")))
-            elif not self._pending_autoplay:
-                self.media_player.pause()
-                self.btn_play.setIcon(QIcon(str(ICONS_DIR / "play.png")))
+    def _start_playback(self):
+        self.decoder.set_playing(True)
+        self.audio_stream.play()
+        self.clock.start()
+        self._tick_timer.start()
+        self._apply_icon(self.btn_play, "pause.png")
 
     def is_playing(self) -> bool:
-        return (
-            self.media_player.playbackState()
-            == QMediaPlayer.PlaybackState.PlayingState
-            or self._gap_playing
-        )
+        return self.clock.is_running
 
     def toggle_play(self):
         if self.is_playing():
-            self.stop_gap_playback()
-            self.media_player.pause()
-            self.btn_play.setIcon(QIcon(str(ICONS_DIR / "play.png")))
+            self.audio_stream.pause()
+            self.clock.pause()
+            self.decoder.set_playing(False)
+            self._tick_timer.stop()
+            self._apply_icon(self.btn_play, "play.png")
         else:
             self.play_requested.emit()
 
     def fast_forward_hold(self, active: bool):
         if active:
-            new_position = self.media_player.position() + 1500
-            self.media_player.setPosition(
-                min(new_position, self.media_player.duration())
-            )
+            pos_ms = int(round(self.clock.current_time() * 1000)) + 1500
+            self.set_position(min(pos_ms, max(0, self._duration_ms)))
 
     def rewind_hold(self, active: bool):
         if active:
-            new_position = self.media_player.position() - 1500
-            self.media_player.setPosition(max(new_position, 0))
+            pos_ms = int(round(self.clock.current_time() * 1000)) - 1500
+            self.set_position(max(0, pos_ms))
 
     def frame_forward(self):
-        new_position = self.media_player.position() + 33
-        self.media_player.setPosition(
-            min(new_position, self.media_player.duration())
-        )
+        step_ms = int(round(1000.0 / max(1.0, self.decoder.fps)))
+        pos_ms = int(round(self.clock.current_time() * 1000)) + step_ms
+        self.set_position(min(pos_ms, max(0, self._duration_ms)))
 
     def frame_backward(self):
-        new_position = self.media_player.position() - 33
-        self.media_player.setPosition(max(new_position, 0))
+        step_ms = int(round(1000.0 / max(1.0, self.decoder.fps)))
+        pos_ms = int(round(self.clock.current_time() * 1000)) - step_ms
+        self.set_position(max(0, pos_ms))
 
-    def _on_position_changed(self, position: int):
-        self.slider.setValue(position)
-        duration = self.media_player.duration()
-        self._update_time_label(position, duration)
-        self.playback_tick.emit(position, duration)
+    def _on_slider_pressed(self):
+        self._scrubbing_slider = True
 
-    def _on_duration_changed(self, duration: int):
-        self.slider.setRange(0, duration)
-        self._update_time_label(self.media_player.position(), duration)
+    def _on_slider_released(self):
+        self._scrubbing_slider = False
+        self.set_position(self.slider.value())
 
-    def set_position(self, position: int):
-        self.media_player.setPosition(position)
+    def set_position(self, position_ms: int):
+        seek_sec = max(0.0, position_ms / 1000.0)
+        self.clock.seek(seek_sec)
+        if not self._scrubbing_slider:
+            self.slider.setValue(int(round(seek_sec * 1000)))
+        self._update_time_label(int(round(seek_sec * 1000)), self._duration_ms)
 
-    def _update_time_label(self, position: int, duration: int):
-        pos_sec = max(0, position // 1000)
-        dur_sec = max(0, duration // 1000)
+        if not self._in_black_screen and self.decoder.path is not None:
+            self.decoder.seek(seek_sec)
+
+    def _on_tick(self):
+        if not self.clock.is_running:
+            self._tick_timer.stop()
+            return
+
+        now_t = self.clock.tick()
+
+        if self._in_black_screen:
+            self.playback_tick.emit(-1, 0)
+            return
+
+        pos_ms = int(round(now_t * 1000))
+
+        if self.decoder.path is not None:
+            self.decoder.set_clock_hint(now_t)
+            img = self.decoder.get_frame(now_t)
+            if img is not None:
+                self._display_image(img, smooth=False)
+
+        if not self._scrubbing_slider and abs(pos_ms - self._last_slider_ms) >= 40:
+            self._last_slider_ms = pos_ms
+            self.slider.setValue(pos_ms)
+        self._update_time_label(pos_ms, self._duration_ms)
+
+        self.playback_tick.emit(pos_ms, self._duration_ms)
+
+    def _update_time_label(self, position_ms: int, duration_ms: int):
+        pos_sec = max(0, position_ms // 1000)
+        key = pos_sec * 100000 + duration_ms // 1000
+        if key == self._last_label_sec:
+            return
+        self._last_label_sec = key
+        dur_sec = max(0, duration_ms // 1000)
         pos_str = f"{pos_sec // 60:02d}:{pos_sec % 60:02d}"
         dur_str = f"{dur_sec // 60:02d}:{dur_sec % 60:02d}"
         self.lbl_time.setText(f"{pos_str} / {dur_str}")
 
     def stop_and_release(self):
-        self.media_player.stop()
-        self.media_player.setSource(QUrl())
-
-    def show_black_screen(self, keep_playing: bool = False):
-        """Affiche un écran noir et coupe le son hors clip sans casser le pipeline."""
-        self.video_widget.hide()
-        self.audio_output.setMuted(True)
-        self._gap_playing = keep_playing
-
-        if keep_playing:
-            # Si le lecteur tourne déjà sur la source active, on laisse l'horloge avancer
-            # sans faire pause() + play() pour préserver la synchro A/V.
-            if (
-                self.media_player.playbackState()
-                != QMediaPlayer.PlaybackState.PlayingState
-            ):
-                self._timeline_timer.start()
-            self.btn_play.setIcon(QIcon(str(ICONS_DIR / "pause.png")))
-        else:
-            self._timeline_timer.stop()
-            self.media_player.pause()
-            self.btn_play.setIcon(QIcon(str(ICONS_DIR / "play.png")))
-
-    def start_gap_playback(self):
-        """Démarre l'avance de la tête de lecture sur une zone vide (écran noir)."""
-        self._gap_playing = True
-        self._timeline_timer.start()
-        self.btn_play.setIcon(QIcon(str(ICONS_DIR / "pause.png")))
-
-    def stop_gap_playback(self):
-        self._gap_playing = False
-        self._timeline_timer.stop()
-
-    def _on_gap_timer_tick(self):
-        if not self._gap_playing:
-            self._timeline_timer.stop()
-            return
-        self.playback_tick.emit(-1, 0)
+        self._tick_timer.stop()
+        self.clock.pause()
+        self.audio_stream.release()
+        self.decoder.close()

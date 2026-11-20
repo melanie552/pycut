@@ -47,6 +47,7 @@ class TimelineScene(QGraphicsScene):
         height = RULER_HEIGHT + len(self.tracks) * TRACK_HEIGHT
         self.setSceneRect(0, 0, width, height)
         self.set_playhead_time(self.playhead_time)
+        self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.BackgroundLayer)
         self.update()
 
     def add_track(self, track_type: str):
@@ -212,4 +213,5 @@ class TimelineScene(QGraphicsScene):
             width = HEADER_WIDTH + self.total_seconds * self.pps
             height = RULER_HEIGHT + len(self.tracks) * TRACK_HEIGHT
             self.setSceneRect(0, 0, width, height)
+            self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.BackgroundLayer)
             self.update()

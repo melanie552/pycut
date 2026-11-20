@@ -17,6 +17,8 @@ class TimelineView(QGraphicsView):
     def __init__(self, scene: TimelineScene, parent=None):
         super().__init__(scene, parent)
         self.setAcceptDrops(True)
+        self.setCacheMode(QGraphicsView.CacheModeFlag.CacheBackground)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.setStyleSheet(
             "border: 1px solid #3A1F5D; border-radius: 6px; background-color: #1A0C2E;"
