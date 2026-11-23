@@ -21,6 +21,7 @@ from src.data.project_file import (
     save_project_file,
     thumbnail_file_path,
 )
+from src.playback.image_decoder import is_image
 from src.ui.components.media_panel import MediaPanelWidget
 from src.ui.components.player_widget import PlayerWidget
 from src.ui.components.timeline_widget import TimelineWidget
@@ -111,6 +112,7 @@ class EditorView(QWidget):
         )
         self.timeline_widget.clip_selected.connect(self._on_timeline_clip_selected)
         self.timeline_widget.playhead_changed.connect(self._on_timeline_scrubbed)
+        self.timeline_widget.scene.timeline_changed.connect(self._on_timeline_changed)
 
         self.player_widget.playback_tick.connect(self._on_player_tick)
         self.player_widget.play_requested.connect(self._start_timeline_playback)
@@ -125,11 +127,29 @@ class EditorView(QWidget):
         clamped_rel = min(rel, duration)
         return in_point + clamped_rel
 
+    def _on_timeline_changed(self):
+        """Une image étirée sur la timeline change la durée du lecteur."""
+        clip = self._active_timeline_clip
+        if (
+            clip
+            and is_image(clip["file_path"])
+            and self.player_widget.video_path == clip["file_path"]
+        ):
+            self.player_widget.set_duration_ms(self._clip_media_end_ms(clip))
+
+    @staticmethod
+    def _clip_media_end_ms(clip: dict) -> int:
+        """Fin du clip dans le média (utile pour les images, qui n'ont pas de durée propre)."""
+        return int(round((float(clip.get("in_point", 0.0)) + float(clip["duration"])) * 1000))
+
     def _activate_clip_at(self, clip: dict, timeline_time_sec: float, auto_play: bool):
         self._active_timeline_clip = clip
         media_sec = self._clip_media_offset_sec(clip, timeline_time_sec)
         self.player_widget.load_video(
-            clip["file_path"], seek_ms=int(round(media_sec * 1000)), auto_play=auto_play
+            clip["file_path"],
+            seek_ms=int(round(media_sec * 1000)),
+            auto_play=auto_play,
+            duration_ms=self._clip_media_end_ms(clip),
         )
         self.player_widget.clock.seek(media_sec)
 
@@ -151,6 +171,7 @@ class EditorView(QWidget):
                 clip_data["file_path"],
                 seek_ms=int(round(media_sec * 1000)),
                 auto_play=False,
+                duration_ms=self._clip_media_end_ms(clip_data),
             )
 
     def _on_timeline_scrubbed(self, time_sec: float):

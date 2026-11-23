@@ -4,12 +4,15 @@ import cv2
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QMessageBox
 
+from src.playback.image_decoder import DEFAULT_IMAGE_DURATION_S, is_image
 from src.ui.components.timeline_scene import TimelineScene
 from src.ui.components.timeline_view import TimelineView
 
 
 def get_media_duration(file_path: str) -> float:
-    """Récupère la durée d'un média en secondes via OpenCV."""
+    """Récupère la durée d'un média en secondes via OpenCV (durée par défaut pour une image)."""
+    if is_image(file_path):
+        return DEFAULT_IMAGE_DURATION_S
     cap = cv2.VideoCapture(file_path)
     if not cap.isOpened():
         return 5.0

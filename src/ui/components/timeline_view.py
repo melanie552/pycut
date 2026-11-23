@@ -1,6 +1,8 @@
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QGraphicsView
 
+from src.playback.image_decoder import is_image
+
 from src.ui.components.timeline_scene import (
     HEADER_WIDTH,
     RULER_HEIGHT,
@@ -43,7 +45,7 @@ class TimelineView(QGraphicsView):
         elif event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 candidate = url.toLocalFile()
-                if candidate.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mp3", ".wav")):
+                if candidate.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mp3", ".wav")) or is_image(candidate):
                     file_path = candidate
                     break
 
