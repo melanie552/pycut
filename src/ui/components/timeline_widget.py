@@ -162,6 +162,20 @@ class TimelineWidget(QFrame):
         candidates.sort(key=lambda c: (c["track_index"], c["start_time"]))
         return candidates[0]
 
+    def get_media_clip_at(self, time_sec: float) -> dict | None:
+        """Clip vidéo/audio (hors images) prioritaire à `time_sec` : il pilote horloge et son."""
+        candidates = []
+        for item in self.scene.clip_items:
+            c = item.clip_data
+            if is_image(c["file_path"]):
+                continue
+            if c["start_time"] <= time_sec < (c["start_time"] + c["duration"]):
+                candidates.append(c)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda c: (c["track_index"], c["start_time"]))
+        return candidates[0]
+
     def get_next_clip_after(self, time_sec: float) -> dict | None:
         upcoming = [c for c in self._media_clips() if c["start_time"] >= time_sec - 0.05]
         if not upcoming:

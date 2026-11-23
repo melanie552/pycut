@@ -151,17 +151,53 @@ class EditorView(QWidget):
         return int(round((float(clip.get("in_point", 0.0)) + float(clip["duration"])) * 1000))
 
     def _activate_clip_at(self, clip: dict, timeline_time_sec: float, auto_play: bool):
-        self._active_timeline_clip = clip
-        media_sec = self._clip_media_offset_sec(clip, timeline_time_sec)
+        """Active `clip`. Si c'est une image posée sur une vidéo, la vidéo reste la source
+        (horloge + son) et l'image n'est qu'un calque affiché par-dessus."""
+        driver = clip
+        overlay = None
+        if is_image(clip["file_path"]):
+            base = self.timeline_widget.get_media_clip_at(timeline_time_sec)
+            if base is not None:
+                driver, overlay = base, clip
+
+        self._active_timeline_clip = driver
+        self.player_widget.set_overlay_image(overlay["file_path"] if overlay else None)
+        media_sec = self._clip_media_offset_sec(driver, timeline_time_sec)
         self.player_widget.load_video(
-            clip["file_path"],
+            driver["file_path"],
             seek_ms=int(round(media_sec * 1000)),
             auto_play=auto_play,
-            duration_ms=self._clip_media_end_ms(clip),
+            duration_ms=self._clip_media_end_ms(driver),
         )
+
+    def _sync_layers(self, clip: dict, top: dict | None, timeline_pos: float):
+        """Pendant la lecture : gère calque image / changement de clip SANS relancer le son
+        quand une image passe simplement par-dessus la vidéo en cours."""
+        if top is None:
+            return
+        clip_is_image = is_image(clip["file_path"])
+        base = self.timeline_widget.get_media_clip_at(timeline_pos)
+
+        if clip_is_image:
+            # Une vidéo vient d'apparaître sous l'image : elle reprend la main (son compris)
+            if top["id"] != clip["id"] or base is not None:
+                self._activate_clip_at(top, timeline_pos, auto_play=True)
+            return
+
+        # Le pilote actuel est une vidéo
+        if top["id"] == clip["id"]:
+            self.player_widget.set_overlay_image(None)
+        elif is_image(top["file_path"]):
+            if base is not None and base["id"] != clip["id"]:
+                self._activate_clip_at(top, timeline_pos, auto_play=True)
+            else:
+                self.player_widget.set_overlay_image(top["file_path"])
+        else:
+            self._activate_clip_at(top, timeline_pos, auto_play=True)
 
     def _preview_media_file(self, file_path: str):
         self._active_timeline_clip = None
+        self.player_widget.set_overlay_image(None)
         self.player_widget.load_video(file_path, seek_ms=0, auto_play=True)
         self.player_widget.set_effects([])
 
@@ -247,9 +283,9 @@ class EditorView(QWidget):
             self.timeline_widget.set_playhead_from_player(timeline_pos)
             self._sync_effects(timeline_pos)
             # Un clip d'une piste plus haute démarre/est présent : il prend le dessus
+            # (une image devient un simple calque, la vidéo et son son continuent)
             top = self.timeline_widget.get_clip_at(timeline_pos)
-            if top is not None and top["id"] != clip["id"]:
-                self._activate_clip_at(top, timeline_pos, auto_play=True)
+            self._sync_layers(clip, top, timeline_pos)
             return
 
         self.timeline_widget.set_playhead_from_player(clip_end)

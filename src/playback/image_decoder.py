@@ -28,6 +28,19 @@ def _load_with_pillow(path: str) -> QImage | None:
         return None
 
 
+def load_qimage(path: str) -> QImage:
+    """Charge une image (EXIF respecté, repli Pillow). Lève ValueError si illisible."""
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    image = reader.read()
+    if image.isNull():
+        qt_error = reader.errorString()
+        image = _load_with_pillow(path)
+        if image is None:
+            raise ValueError(f"Image illisible : {path} ({qt_error})")
+    return image
+
+
 class ImageDecoder(QObject):
     """Même interface que VideoDecoder, pour une image fixe."""
 
@@ -42,14 +55,7 @@ class ImageDecoder(QObject):
         self._dirty = False  # True = l'image n'a pas encore été affichée
 
     def open(self, file_path: str, duration: float | None = None):
-        reader = QImageReader(file_path)
-        reader.setAutoTransform(True)  # respecte l'orientation EXIF des photos
-        image = reader.read()
-        if image.isNull():
-            qt_error = reader.errorString()
-            image = _load_with_pillow(file_path)
-            if image is None:
-                raise ValueError(f"Image illisible : {file_path} ({qt_error})")
+        image = load_qimage(file_path)
         self._image = image
         self.path = file_path
         self.duration = duration or DEFAULT_IMAGE_DURATION_S
