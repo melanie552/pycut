@@ -24,7 +24,7 @@ from src.data.project_file import (
 from src.ui.components.media_panel import MediaPanelWidget
 from src.ui.components.player_widget import PlayerWidget
 from src.ui.components.timeline_widget import TimelineWidget
-
+from src.ui.components.effects_panel import EffectsPanelWidget
 
 class EditorView(QWidget):
     """Vue principale d'édition regroupant ressources, lecteur et timeline."""
@@ -92,16 +92,9 @@ class EditorView(QWidget):
 
         self.media_panel.media_selected.connect(self._preview_media_file)
 
-        panel_right = QFrame()
-        panel_right.setStyleSheet(
-            "background-color: #2D1B4E; border-radius: 8px; padding: 8px;"
-        )
-        layout_right = QVBoxLayout(panel_right)
-        layout_right.addWidget(
-            QLabel("Propriétés / Effets", styleSheet="color: #E0B0FF; font-weight: bold;")
-        )
-        layout_right.addStretch()
-        center_layout.addWidget(panel_right, stretch=1)
+        self.effects_panel = EffectsPanelWidget()
+        self.effects_panel.effect_selected.connect(self._on_effect_selected)
+        center_layout.addWidget(self.effects_panel, stretch=1)
 
         main_layout.addLayout(center_layout, stretch=3)
 
@@ -312,3 +305,6 @@ class EditorView(QWidget):
 
     def cleanup(self):
         self.player_widget.stop_and_release()
+
+    def _on_effect_selected(self, effect_id: str):
+        print(f"Effet sélectionné : {effect_id}")
