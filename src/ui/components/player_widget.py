@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.playback.audio_mixer_stream import AudioMixerStream
-from src.playback.image_decoder import ImageDecoder, is_image
+from src.playback.image_decoder import ImageDecoder, is_image, load_qimage
 from src.playback.master_clock import MasterClock
 from src.playback.video_decoder import VideoDecoder
 from src.ui.components.hold_button import HoldButton
@@ -49,8 +49,13 @@ class VideoSurface(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._image: QImage | None = None
+        self._overlay: QImage | None = None  # image affichée PAR-DESSUS la vidéo
         self._smooth = True
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+
+    def set_overlay(self, image: QImage | None):
+        self._overlay = image
+        self.update()
 
     def set_image(self, image: QImage | None, smooth: bool = False):
         self._image = image
@@ -61,19 +66,21 @@ class VideoSurface(QWidget):
         return self._image is not None
 
     def paintEvent(self, event):
-        if self._image is None or self._image.isNull():
+        image = self._overlay if self._overlay is not None else self._image
+        smooth = True if self._overlay is not None else self._smooth
+        if image is None or image.isNull():
             return
-        iw, ih = self._image.width(), self._image.height()
+        iw, ih = image.width(), image.height()
         ww, wh = self.width(), self.height()
         if iw <= 0 or ih <= 0 or ww <= 0 or wh <= 0:
             return
         scale = min(ww / iw, wh / ih)
         w, h = int(iw * scale), int(ih * scale)
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._smooth)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth)
         painter.drawImage(
             self.rect().adjusted((ww - w) // 2, (wh - h) // 2, -(ww - w + 1) // 2, -(wh - h + 1) // 2),
-            self._image,
+            image,
         )
         painter.end()
 
@@ -91,6 +98,7 @@ class PlayerWidget(QWidget):
         self._duration_ms: int = 0
         self._in_black_screen: bool = False
         self._scrubbing_slider: bool = False
+        self._overlay_path: str | None = None
 
         self.clock = MasterClock()
         self.video_decoder = VideoDecoder(parent=self)
@@ -249,6 +257,27 @@ class PlayerWidget(QWidget):
         if self.is_playing() and not self._in_black_screen:
             self.audio_stream.play()
 
+    def set_overlay_image(self, path: str | None):
+        """Affiche une image par-dessus la vidéo SANS toucher à la lecture (horloge, audio, décodeur).
+
+        Les frames vidéo continuent d'être décodées en dessous ; `None` retire le calque.
+        """
+        if path == self._overlay_path:
+            return
+        if path is None:
+            self._overlay_path = None
+            self.video_surface.set_overlay(None)
+            return
+        try:
+            image = load_qimage(path)
+        except Exception as exc:
+            print(f"[PlayerWidget] Calque image illisible {path} : {exc}")
+            self._overlay_path = None
+            self.video_surface.set_overlay(None)
+            return
+        self._overlay_path = path
+        self.video_surface.set_overlay(image)
+
     def _display_image(self, image: QImage | None, smooth: bool = False):
         self.video_surface.set_image(image, smooth)
 
@@ -279,6 +308,7 @@ class PlayerWidget(QWidget):
     def show_black_screen(self, keep_playing: bool = False):
         """Affiche un écran noir net et coupe l'audio actif."""
         self._in_black_screen = True
+        self.set_overlay_image(None)
         self._display_image(None)
         self.decoder.set_playing(False)
         self.audio_stream.pause()
@@ -305,6 +335,8 @@ class PlayerWidget(QWidget):
         """
         self._in_black_screen = False
         is_img = self._select_decoder(file_path)
+        if is_img:
+            self.set_overlay_image(None)  # une image pilote seule : pas de calque
 
         self.btn_play.setEnabled(True)
         self.btn_rewind.setEnabled(True)
