@@ -2,16 +2,19 @@ from pathlib import Path
 from PyQt6.QtCore import QSize
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
-
+...
+from src.processing.exporter import ExportWorker
 from src.data import create_project, get_project_by_path, update_project
 from src.data.project_file import (
     default_project_data,
@@ -25,6 +28,7 @@ from src.ui.components.media_panel import MediaPanelWidget
 from src.ui.components.player_widget import PlayerWidget
 from src.ui.components.timeline_widget import TimelineWidget
 from src.ui.components.effects_panel import EffectsPanelWidget
+from src.processing.exporter import ExportWorker
 
 class EditorView(QWidget):
     """Vue principale d'édition regroupant ressources, lecteur et timeline."""
@@ -37,6 +41,9 @@ class EditorView(QWidget):
         self.project_id = None
         self.project_name = "Projet_sans_nom"
         self._active_timeline_clip: dict | None = None
+
+        self._export_worker: ExportWorker | None = None
+        self._export_dialog: QProgressDialog | None = None
 
         self._init_ui()
         self._load_existing_project()
@@ -69,6 +76,13 @@ class EditorView(QWidget):
         self.file_title = QLabel(self.project_name)
         self.file_title.setStyleSheet("color: white; font-weight: bold;")
 
+        btn_export = QPushButton("🎬 Exporter")
+        btn_export.setStyleSheet(
+            "background-color: #5D2A80; color: white; border-radius: 4px; padding:"
+            " 6px 12px;"
+        )
+        btn_export.clicked.connect(self._export_video)
+
         btn_save = QPushButton("💾 Enregistrer")
         btn_save.setStyleSheet(
             "background-color: #5D2A80; color: white; border-radius: 4px; padding:"
@@ -80,6 +94,7 @@ class EditorView(QWidget):
         top_bar.addWidget(self.file_title)
         top_bar.addStretch()
         top_bar.addWidget(btn_save)
+        top_bar.addWidget(btn_export)
         main_layout.addLayout(top_bar)
 
         center_layout = QHBoxLayout()
@@ -303,7 +318,60 @@ class EditorView(QWidget):
 
         QMessageBox.information(self, "PyCut", "Projet enregistré.")
 
+    def _export_video(self):
+        tracks, clips, total_duration = self.timeline_widget.export_state()
+        if not clips or total_duration <= 0:
+            QMessageBox.warning(self, "PyCut", "La timeline est vide, rien à exporter.")
+            return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+
+        default_name = f"{self.project_name}.mp4"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Exporter la vidéo",
+            str(Path.home() / "Videos" / default_name),
+            "Vidéo MP4 (*.mp4)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".mp4"):
+            path += ".mp4"
+
+        # On coupe la lecture pour libérer le CPU pendant l'export
+        self.player_widget.stop_and_release()
+
+        self._export_dialog = QProgressDialog("Export en cours…", "Annuler", 0, 100, self)
+        self._export_dialog.setWindowTitle("Exporter")
+        self._export_dialog.setMinimumDuration(0)
+        self._export_dialog.setAutoClose(False)
+        self._export_dialog.setAutoReset(False)
+
+        self._export_worker = ExportWorker(tracks, clips, total_duration, path, parent=self)
+        self._export_worker.progress.connect(self._export_dialog.setValue)
+        self._export_worker.finished_ok.connect(self._on_export_done)
+        self._export_worker.failed.connect(self._on_export_failed)
+        self._export_dialog.canceled.connect(self._export_worker.cancel)
+        self._export_worker.start()
+
+    def _close_export_dialog(self):
+        if self._export_dialog is not None:
+            self._export_dialog.canceled.disconnect()
+            self._export_dialog.close()
+            self._export_dialog = None
+
+    def _on_export_done(self, path: str):
+        self._close_export_dialog()
+        QMessageBox.information(self, "PyCut", f"Vidéo exportée :\n{path}")
+
+    def _on_export_failed(self, message: str):
+        self._close_export_dialog()
+        QMessageBox.warning(self, "PyCut", message)
+
     def cleanup(self):
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.cancel()
+            self._export_worker.wait(3000)
         self.player_widget.stop_and_release()
 
     def _on_effect_selected(self, effect_id: str):
