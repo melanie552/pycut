@@ -38,7 +38,7 @@ class MasterClock:
         return self._base_time + elapsed
 
     def tick(self) -> float:
-        """Avance l'horloge selon la vitesse courante (recalée sur l'audio uniquement en 1.0x)."""
+        """Avance l'horloge selon la vitesse courante (recalée en continu sur l'audio)."""
         if not self._running:
             return self._base_time
         now = time.monotonic()
@@ -49,12 +49,12 @@ class MasterClock:
             pos = self._audio.clock_position()
             if pos is not None:
                 err = pos - t
-                if abs(err) > 0.15:
-                    t = pos if err > 0 else t
+                if abs(err) > 0.08:
+                    t = pos
                 else:
-                    t += err * 0.05
+                    t += err * 0.2
 
-        self._base_time = max(self._base_time, t)
+        self._base_time = max(0.0, t)
         self._last_monotonic = now
         return self._base_time
 

@@ -1,4 +1,5 @@
 import threading
+import time
 from collections import deque
 
 import av
@@ -148,6 +149,8 @@ class VideoDecoder(QObject):
         scale = min(bw / w, bh / h)
         if scale >= 1.0:  # jamais d'agrandissement côté décodeur
             scale = 1.0
+        if self._fast and self._playing:
+            scale *= 0.5  # en retard : on décode plus petit pour rattraper
         nw, nh = max(2, int(round(w * scale))), max(2, int(round(h * scale)))
         return nw - (nw % 2), nh - (nh % 2)
 
@@ -174,6 +177,7 @@ class VideoDecoder(QObject):
         skipping = False
         gen = -1
         last_pts = 0.0
+        last_emit = 0.0
 
         while True:
             with self._cond:
@@ -231,13 +235,18 @@ class VideoDecoder(QObject):
                     continue
                 skipping = False
             elif pts < self._clock_hint - 2 * period:
-                # En retard sur l'horloge : on décode sans convertir pour rattraper
+                # En retard : on saute des frames, mais on en affiche au moins une toutes les 40 ms
                 self._fast = True
-                continue
+                if time.monotonic() - last_emit < 0.04:
+                    continue
             elif self._fast and pts > self._clock_hint + 4 * period:
                 self._fast = False  # largement en avance : on remonte en qualité
 
-            img = self._to_qimage(frame)
+            try:
+                img = self._to_qimage(frame)
+            except Exception:
+                continue
+            last_emit = time.monotonic()
             with self._cond:
                 if gen != self._gen:
                     continue

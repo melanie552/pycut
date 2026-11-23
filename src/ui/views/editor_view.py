@@ -131,7 +131,6 @@ class EditorView(QWidget):
         self.player_widget.load_video(
             clip["file_path"], seek_ms=int(round(media_sec * 1000)), auto_play=auto_play
         )
-        self.player_widget.clock.seek(media_sec)
 
     def _preview_media_file(self, file_path: str):
         self._active_timeline_clip = None
@@ -215,9 +214,19 @@ class EditorView(QWidget):
 
         if not reached_clip_end and not reached_media_end:
             self.timeline_widget.set_playhead_from_player(timeline_pos)
+            # Un clip d'une piste plus haute démarre/est présent : il prend le dessus
+            top = self.timeline_widget.get_clip_at(timeline_pos)
+            if top is not None and top["id"] != clip["id"]:
+                self._activate_clip_at(top, timeline_pos, auto_play=True)
             return
 
         self.timeline_widget.set_playhead_from_player(clip_end)
+
+        # Le clip du dessus est fini : on revient sur un clip plus bas encore en cours
+        under = self.timeline_widget.get_clip_at(clip_end + 0.001)
+        if under is not None and under["id"] != clip["id"]:
+            self._activate_clip_at(under, clip_end, auto_play=True)
+            return
 
         next_clip = self.timeline_widget.get_next_clip_after(clip_end)
         if next_clip and next_clip["id"] != clip["id"]:

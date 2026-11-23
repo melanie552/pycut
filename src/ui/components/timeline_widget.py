@@ -153,7 +153,7 @@ class TimelineWidget(QFrame):
                 candidates.append(c)
         if not candidates:
             return None
-        candidates.sort(key=lambda c: c["track_index"])
+        candidates.sort(key=lambda c: (c["track_index"], c["start_time"]))
         return candidates[0]
 
     def get_next_clip_after(self, time_sec: float) -> dict | None:

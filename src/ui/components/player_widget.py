@@ -241,7 +241,7 @@ class PlayerWidget(QWidget):
         if speed <= 0:
             return
         self.clock.set_speed(speed)
-        self.audio_stream.set_speed(speed)
+        self.audio_stream.set_speed(speed, at=self.clock.current_time())
         if self.is_playing() and not self._in_black_screen:
             self.audio_stream.play()
 
@@ -314,7 +314,7 @@ class PlayerWidget(QWidget):
 
     def _start_playback(self):
         self.decoder.set_playing(True)
-        self.audio_stream.set_speed(self.clock.speed)
+        self.audio_stream.set_speed(self.clock.speed, at=self.clock.current_time())
         self.audio_stream.play()
         self.clock.start()
         self._tick_timer.start()

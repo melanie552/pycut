@@ -1,4 +1,6 @@
 import threading
+import traceback
+from fractions import Fraction
 from collections import deque
 
 import av
@@ -35,7 +37,7 @@ def _make_atempo_graph(
         sample_rate=sample_rate,
         format=fmt,
         layout=layout,
-        time_base=(1, sample_rate),
+        time_base=Fraction(1, sample_rate),
     )
     prev = abuffer
     for spec in specs:
@@ -48,6 +50,18 @@ def _make_atempo_graph(
     prev.link_to(abuffersink)
     graph.configure()
     return graph, abuffer, abuffersink
+
+
+def _pitch_resample(pcm: np.ndarray, speed: float) -> np.ndarray:
+    """Repli si `atempo` est indisponible : changement de vitesse par ré-échantillonnage."""
+    n = len(pcm)
+    if n < 2 or abs(speed - 1.0) < 1e-6:
+        return pcm
+    idx = np.arange(0, n - 1, speed)
+    i0 = idx.astype(np.int64)
+    frac = (idx - i0)[:, None]
+    out = pcm[i0] * (1.0 - frac) + pcm[np.minimum(i0 + 1, n - 1)] * frac
+    return out.astype(np.int16)
 
 
 class _PcmDevice(QIODevice):
@@ -174,13 +188,15 @@ class AudioMixerStream:
         self._eof = False
 
     # --------------------------------------------------------- contrôle
-    def set_speed(self, speed: float):
+    def set_speed(self, speed: float, at: float | None = None):
         """Change la vitesse de lecture audio (ex. 0.25, 0.5, 1.0, 1.5, 2.0, 5.0)."""
         speed = max(0.05, float(speed))
         with self._cond:
             if abs(speed - self._speed) < 1e-6:
                 return
-            current_media_pos = self._clock_position_unlocked()
+            current_media_pos = (
+                float(at) if at is not None else self._clock_position_unlocked()
+            )
             reset_pos = (
                 current_media_pos
                 if current_media_pos is not None
@@ -190,8 +206,6 @@ class AudioMixerStream:
             self._reset_buffer(reset_pos)
             self._seek_req = reset_pos
             self._cond.notify_all()
-        if self._sink_started:
-            self._restart_sink()
 
     def seek(self, seconds: float, force: bool = False):
         target = max(0.0, float(seconds))
@@ -239,6 +253,10 @@ class AudioMixerStream:
             return None
         if self._eof and self._buffered == 0:
             return None
+        if self._buffered == 0 and not self._eof:
+            return None
+        if self._consumed == 0:  # l'audio n'a pas encore démarré : ne pilote pas l'horloge
+            return None
         played_pcm_sec = self._consumed / (self.SAMPLE_RATE * self.FRAME_BYTES)
         media_elapsed = max(0.0, played_pcm_sec - self.OUTPUT_LATENCY_SEC) * self._speed
         return self._base + media_elapsed
@@ -279,6 +297,7 @@ class AudioMixerStream:
         rate = self.SAMPLE_RATE
         tb = float(stream.time_base) if stream.time_base is not None else 0.0
         resampler = None
+        use_fallback = False
         tempo_graph = None
         tempo_in = None
         tempo_out = None
@@ -330,9 +349,15 @@ class AudioMixerStream:
                     resampler = av.AudioResampler(
                         format="s16", layout="stereo", rate=rate
                     )
-                    built = _make_atempo_graph(
-                        current_speed, rate, layout="stereo", fmt="s16"
-                    )
+                    use_fallback = False
+                    try:
+                        built = _make_atempo_graph(
+                            current_speed, rate, layout="stereo", fmt="s16"
+                        )
+                    except Exception:
+                        traceback.print_exc()
+                        built = None
+                        use_fallback = abs(current_speed - 1.0) > 1e-6
                     if built is not None:
                         tempo_graph, tempo_in, tempo_out = built
                     else:
@@ -344,19 +369,25 @@ class AudioMixerStream:
                     first = False
                     if frame.pts is not None and tb > 0:
                         raw_discard = max(0.0, (target - frame.pts * tb))
-                        discard = int(round(raw_discard * current_speed * rate))
+                        discard = int(round(raw_discard / max(current_speed, 1e-6) * rate))
 
                 resampled_frames = resampler.resample(frame)
                 filtered_frames: list[av.AudioFrame] = []
 
                 if tempo_graph is not None and tempo_in is not None and tempo_out is not None:
-                    for rf in resampled_frames:
-                        tempo_in.push(rf)
-                        while True:
-                            try:
-                                filtered_frames.append(tempo_out.pull())
-                            except (av.error.BlockingIOError, av.error.EOFError):
-                                break
+                    try:
+                        for rf in resampled_frames:
+                            tempo_in.push(rf)
+                            while True:
+                                try:
+                                    filtered_frames.append(tempo_out.pull())
+                                except (av.error.BlockingIOError, av.error.EOFError):
+                                    break
+                    except Exception:
+                        traceback.print_exc()
+                        tempo_graph = tempo_in = tempo_out = None
+                        use_fallback = True
+                        filtered_frames = list(resampled_frames)
                 else:
                     filtered_frames.extend(resampled_frames)
 
@@ -366,6 +397,8 @@ class AudioMixerStream:
                     pcm = np.frombuffer(arr.tobytes(), dtype=np.int16)
                     pcm = pcm[: (pcm.size // self.CHANNELS) * self.CHANNELS]
                     pcm = pcm.reshape(-1, self.CHANNELS)
+                    if use_fallback:
+                        pcm = _pitch_resample(pcm, current_speed)
                     if discard > 0:
                         cut = min(discard, len(pcm))
                         pcm = pcm[cut:]
