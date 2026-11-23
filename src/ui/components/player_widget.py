@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.playback.audio_mixer_stream import AudioMixerStream
+from src.playback.image_decoder import ImageDecoder, is_image
 from src.playback.master_clock import MasterClock
 from src.playback.video_decoder import VideoDecoder
 from src.ui.components.hold_button import HoldButton
@@ -78,7 +79,7 @@ class VideoSurface(QWidget):
 
 
 class PlayerWidget(QWidget):
-    """Lecteur contrôlé par horloge maître (MasterClock + VideoDecoder + AudioMixerStream)."""
+    """Lecteur contrôlé par horloge maître (MasterClock + décodeur vidéo/image + AudioMixerStream)."""
 
     # Émet (position_ms, duration_ms) ou (-1, 0) lors d'un tick d'horloge maître
     playback_tick = pyqtSignal(int, int)
@@ -92,7 +93,9 @@ class PlayerWidget(QWidget):
         self._scrubbing_slider: bool = False
 
         self.clock = MasterClock()
-        self.decoder = VideoDecoder(parent=self)
+        self.video_decoder = VideoDecoder(parent=self)
+        self.image_decoder = ImageDecoder(parent=self)
+        self.decoder = self.video_decoder  # décodeur actif (vidéo ou image)
         self.audio_stream = AudioMixerStream(self)
         self.clock.attach_audio(self.audio_stream)
         self._last_slider_ms = -1
@@ -229,6 +232,7 @@ class PlayerWidget(QWidget):
         self.slider.sliderReleased.connect(self._on_slider_released)
         self.slider.sliderMoved.connect(self.set_position)
         self.decoder.frame_ready.connect(self._on_still_frame)
+        self.image_decoder.frame_ready.connect(self._on_still_frame)
         self.combo_speed.currentIndexChanged.connect(self._on_speed_combo_changed)
 
     def _on_speed_combo_changed(self, index: int):
@@ -256,6 +260,15 @@ class PlayerWidget(QWidget):
         if img is not None:
             self._display_image(img, smooth=True)
 
+    def _select_decoder(self, file_path: str) -> bool:
+        """Active le décodeur adapté au fichier. Renvoie True si c'est une image."""
+        img = is_image(file_path)
+        target = self.image_decoder if img else self.video_decoder
+        if target is not self.decoder:
+            self.decoder.set_playing(False)
+            self.decoder = target
+        return img
+
     def open_file(self):
         file_name, _ = QFileDialog.getOpenFileName(
             self, "Sélectionner une vidéo", "", "Vidéos (*.mp4 *.avi *.mov *.mkv)"
@@ -279,9 +292,19 @@ class PlayerWidget(QWidget):
             self._tick_timer.stop()
             self._apply_icon(self.btn_play, "play.png")
 
-    def load_video(self, file_path: str, seek_ms: int = 0, auto_play: bool = True):
-        """Charge ou réutilise la vidéo, positionne à `seek_ms` et met à jour l'état."""
+    def load_video(
+        self,
+        file_path: str,
+        seek_ms: int = 0,
+        auto_play: bool = True,
+        duration_ms: int | None = None,
+    ):
+        """Charge ou réutilise la source (vidéo ou image), positionne à `seek_ms`.
+
+        `duration_ms` n'est utilisé que pour les images (durée du clip sur la timeline).
+        """
         self._in_black_screen = False
+        is_img = self._select_decoder(file_path)
 
         self.btn_play.setEnabled(True)
         self.btn_rewind.setEnabled(True)
@@ -289,17 +312,34 @@ class PlayerWidget(QWidget):
         self.btn_frame_forward.setEnabled(True)
         self.btn_frame_backward.setEnabled(True)
 
-        same_source = self.video_path == file_path and self.decoder.path == file_path
+        # Une image est toujours rouverte : sa durée dépend du clip sur la timeline
+        same_source = (
+            not is_img
+            and self.video_path == file_path
+            and self.decoder.path == file_path
+        )
         seek_sec = max(0.0, seek_ms / 1000.0)
 
         self.clock.pause()
         self.audio_stream.pause()
         if not same_source:
-            self.decoder.open(file_path)
+            try:
+                if is_img:
+                    self.decoder.open(
+                        file_path,
+                        duration=duration_ms / 1000.0 if duration_ms else None,
+                    )
+                else:
+                    self.decoder.open(file_path)
+            except Exception as exc:
+                print(f"[PlayerWidget] Impossible d'ouvrir {file_path} : {exc}")
+                self.show_black_screen()
+                return
             self.video_path = file_path
             self._duration_ms = int(round(self.decoder.duration * 1000))
             self.slider.setRange(0, self._duration_ms)
-            self.audio_stream.load_source(file_path, seek_sec=seek_sec)
+            if not is_img:
+                self.audio_stream.load_source(file_path, seek_sec=seek_sec)
 
         self.clock.seek(seek_sec)  # recale aussi l'audio
         self.decoder.seek(seek_sec)
@@ -312,8 +352,21 @@ class PlayerWidget(QWidget):
             self._tick_timer.stop()
             self._apply_icon(self.btn_play, "play.png")
 
+    def set_duration_ms(self, duration_ms: int):
+        """Met à jour la durée de l'image affichée (clip étiré sur la timeline)."""
+        if self.decoder is not self.image_decoder or self.decoder.path is None:
+            return
+        self.decoder.duration = duration_ms / 1000.0
+        self._duration_ms = int(duration_ms)
+        self.slider.setRange(0, self._duration_ms)
+        self._update_time_label(
+            int(round(self.clock.current_time() * 1000)), self._duration_ms
+        )
+
     def _start_playback(self):
         self.decoder.set_playing(True)
+        if self.decoder is not self.image_decoder:
+            self.audio_stream.play()
         self.audio_stream.set_speed(self.clock.speed, at=self.clock.current_time())
         self.audio_stream.play()
         self.clock.start()
@@ -411,4 +464,5 @@ class PlayerWidget(QWidget):
         self._tick_timer.stop()
         self.clock.pause()
         self.audio_stream.release()
-        self.decoder.close()
+        self.video_decoder.close()
+        self.image_decoder.close()

@@ -11,10 +11,38 @@ from PyQt6.QtWidgets import (
 
 from src.ui.components.media_list_widget import MediaListWidget
 
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
+AUDIO_EXTENSIONS = {".mp3", ".wav"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
+
+def get_media_type(path: str) -> str | None:
+    """Retourne 'video', 'audio', 'image' ou None selon l'extension."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in VIDEO_EXTENSIONS:
+        return "video"
+    if ext in AUDIO_EXTENSIONS:
+        return "audio"
+    if ext in IMAGE_EXTENSIONS:
+        return "image"
+    return None
+
+
+def _build_file_filter() -> str:
+    def patterns(exts):
+        return " ".join(f"*{e}" for e in sorted(exts))
+
+    all_exts = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | IMAGE_EXTENSIONS
+    return (
+        f"Tous les médias ({patterns(all_exts)});;"
+        f"Vidéos ({patterns(VIDEO_EXTENSIONS)});;"
+        f"Audio ({patterns(AUDIO_EXTENSIONS)});;"
+        f"Images ({patterns(IMAGE_EXTENSIONS)})"
+    )
 
 class MediaPanelWidget(QFrame):
     """Panneau de gestion des ressources médias (bouton d'import + liste)."""
 
+    MEDIA_ICONS = {"video": "🎬", "audio": "🎵", "image": "🖼️"}
     media_selected = pyqtSignal(str)
 
     def __init__(self, parent=None):
@@ -60,17 +88,22 @@ class MediaPanelWidget(QFrame):
             self,
             "Importer des médias",
             "",
-            "Médias (*.mp4 *.avi *.mov *.mkv *.mp3 *.wav)",
+            _build_file_filter(),
         )
         if file_paths:
             self.add_media_files(file_paths)
 
     def add_media_files(self, file_paths: list[str]):
         for path in file_paths:
+            media_type = get_media_type(path)
+            if media_type is None:
+                continue  # extension non supportée (utile pour le drag & drop)
+
             file_name = os.path.basename(path)
             if file_name not in self.media_files:
                 self.media_files[file_name] = path
-                item = QListWidgetItem(f" 🎬  {file_name}")
+                icon = self.MEDIA_ICONS[media_type]
+                item = QListWidgetItem(f" {icon}  {file_name}")
                 item.setData(Qt.ItemDataRole.UserRole, path)
                 self.list_widget.addItem(item)
 

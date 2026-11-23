@@ -2,6 +2,8 @@ from PyQt6.QtCore import QMimeData, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QDrag
 from PyQt6.QtWidgets import QAbstractItemView, QListWidget
 
+from src.playback.image_decoder import is_image
+
 
 class MediaListWidget(QListWidget):
     """Liste de médias supportant le drop depuis l'OS et le drag vers la timeline."""
@@ -70,7 +72,7 @@ class MediaListWidget(QListWidget):
             file_paths = []
             for url in event.mimeData().urls():
                 path = url.toLocalFile()
-                if path.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mp3", ".wav")):
+                if path.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mp3", ".wav")) or is_image(path):
                     file_paths.append(path)
             if file_paths:
                 self.files_dropped.emit(file_paths)
