@@ -2,21 +2,30 @@ import time
 
 
 class MasterClock:
-    """Horloge maître (secondes, temps média).
-
-    Quand un moteur audio est attaché et qu'il fournit une position, c'est la
-    sortie audio qui pilote le temps (synchro A/V parfaite). Sinon (écran noir,
-    média sans audio, fin de l'audio) l'horloge murale `time.monotonic` prend le relais.
-    """
+    """Horloge maître (secondes, temps média) avec gestion de la vitesse de lecture."""
 
     def __init__(self):
         self._running: bool = False
         self._base_time: float = 0.0
         self._last_monotonic: float = 0.0
+        self._speed: float = 1.0
         self._audio = None
 
     def attach_audio(self, audio_engine):
         self._audio = audio_engine
+
+    @property
+    def speed(self) -> float:
+        return self._speed
+
+    def set_speed(self, speed: float):
+        speed = float(speed)
+        if speed <= 0:
+            return
+        if self._running:
+            self.tick()
+        self._speed = speed
+        self._last_monotonic = time.monotonic()
 
     @property
     def is_running(self) -> bool:
@@ -25,23 +34,27 @@ class MasterClock:
     def current_time(self) -> float:
         if not self._running:
             return self._base_time
-        return self._base_time + max(0.0, time.monotonic() - self._last_monotonic)
+        elapsed = max(0.0, time.monotonic() - self._last_monotonic) * self._speed
+        return self._base_time + elapsed
 
     def tick(self) -> float:
-        """Avance l'horloge (extrapolation murale lissée, recalée en douceur sur l'audio)."""
+        """Avance l'horloge selon la vitesse courante (recalée en continu sur l'audio)."""
         if not self._running:
             return self._base_time
         now = time.monotonic()
-        t = self._base_time + max(0.0, now - self._last_monotonic)
+        elapsed = max(0.0, now - self._last_monotonic) * self._speed
+        t = self._base_time + elapsed
+
         if self._audio is not None:
             pos = self._audio.clock_position()
             if pos is not None:
                 err = pos - t
-                if abs(err) > 0.15:
-                    t = pos if err > 0 else t  # gros écart : rattrape, ne recule jamais
+                if abs(err) > 0.08:
+                    t = pos
                 else:
-                    t += err * 0.05  # correction douce : pas de saccade due aux paliers audio
-        self._base_time = max(self._base_time, t)
+                    t += err * 0.2
+
+        self._base_time = max(0.0, t)
         self._last_monotonic = now
         return self._base_time
 
