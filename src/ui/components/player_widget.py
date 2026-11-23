@@ -11,7 +11,10 @@ from PyQt6.QtWidgets import (
     QWidget,
     QComboBox
 )
+import cv2, numpy as np
+from PyQt6.QtGui import QImage
 
+from src.processing.effects_catalog import apply_effect
 from src.playback.audio_mixer_stream import AudioMixerStream
 from src.playback.image_decoder import ImageDecoder, is_image
 from src.playback.master_clock import MasterClock
@@ -105,7 +108,9 @@ class PlayerWidget(QWidget):
         self._tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._tick_timer.setInterval(8)  # sondage léger : n'affiche que les nouvelles frames
         self._tick_timer.timeout.connect(self._on_tick)
-
+        
+        self._effects: list[str] = []
+        
         self._init_ui()
         self._connect_signals()
 
@@ -249,7 +254,26 @@ class PlayerWidget(QWidget):
         if self.is_playing() and not self._in_black_screen:
             self.audio_stream.play()
 
+    def set_effects(self, effects: list[str]):
+        if effects == self._effects:
+            return
+        self._effects = list(effects)
+        if not self.clock.is_running:
+            self._on_still_frame()
+
+    def _apply_effects(self, image: QImage) -> QImage:
+        img = image.convertToFormat(QImage.Format.Format_RGB888)
+        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+        arr = np.frombuffer(img.constBits().asstring(h * bpl), np.uint8).reshape(h, bpl)[:, : w * 3]
+        frame = cv2.cvtColor(arr.reshape(h, w, 3), cv2.COLOR_RGB2BGR)
+        for fx in self._effects:
+            frame = apply_effect(fx, frame)
+        rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        return QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+
     def _display_image(self, image: QImage | None, smooth: bool = False):
+        if image is not None and self._effects:
+            image = self._apply_effects(image)
         self.video_surface.set_image(image, smooth)
 
     def _on_still_frame(self):

@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayou
 from src.playback.image_decoder import DEFAULT_IMAGE_DURATION_S, is_image
 from src.ui.components.timeline_scene import TimelineScene
 from src.ui.components.timeline_view import TimelineView
-
+from src.processing.effects_catalog import AVAILABLE_EFFECTS
 
 def get_media_duration(file_path: str) -> float:
     """Récupère la durée d'un média en secondes via OpenCV (durée par défaut pour une image)."""
@@ -112,6 +112,7 @@ class TimelineWidget(QFrame):
         layout.addWidget(self.view)
 
         self.view.media_dropped.connect(self._on_media_dropped)
+        self.view.effect_dropped.connect(self._on_effect_dropped)
         self.scene.playhead_moved.connect(self._on_playhead_moved)
         self.scene.clip_selected.connect(self.clip_selected.emit)
 
@@ -148,38 +149,31 @@ class TimelineWidget(QFrame):
     def get_playhead_time(self) -> float:
         return self.scene.playhead_time
 
+    def _media_clips(self) -> list[dict]:
+        return [i.clip_data for i in self.scene.clip_items if "effect_id" not in i.clip_data]
+
     def get_clip_at(self, time_sec: float) -> dict | None:
-        candidates = []
-        for item in self.scene.clip_items:
-            c = item.clip_data
-            if c["start_time"] <= time_sec < (c["start_time"] + c["duration"]):
-                candidates.append(c)
+        candidates = [
+            c for c in self._media_clips()
+            if c["start_time"] <= time_sec < c["start_time"] + c["duration"]
+        ]
         if not candidates:
             return None
         candidates.sort(key=lambda c: (c["track_index"], c["start_time"]))
         return candidates[0]
 
     def get_next_clip_after(self, time_sec: float) -> dict | None:
-        upcoming = [
-            item.clip_data
-            for item in self.scene.clip_items
-            if item.clip_data["start_time"] >= time_sec - 0.05
-        ]
+        upcoming = [c for c in self._media_clips() if c["start_time"] >= time_sec - 0.05]
         if not upcoming:
             return None
         upcoming.sort(key=lambda c: (c["start_time"], c["track_index"]))
         return upcoming[0]
 
     def get_total_duration(self) -> float:
-        if not self.scene.clip_items:
+        clips = self._media_clips()
+        if not clips:
             return 0.0
-        return round(
-            max(
-                item.clip_data["start_time"] + item.clip_data["duration"]
-                for item in self.scene.clip_items
-            ),
-            3,
-        )
+        return round(max(c["start_time"] + c["duration"] for c in clips), 3)
 
     def export_state(self) -> tuple[list[dict], list[dict], float]:
         clips = [dict(item.clip_data) for item in self.scene.clip_items]
@@ -221,3 +215,29 @@ class TimelineWidget(QFrame):
                     return
 
         self.scene.remove_track(target_idx)
+
+    def _on_effect_dropped(self, effect_id: str, start_time: float):
+        info = next((e for e in AVAILABLE_EFFECTS if e.id == effect_id), None)
+        if info is None:
+            return
+        duration = 5.0
+        self.scene.add_clip({
+            "id": str(uuid.uuid4()),
+            "name": info.name,
+            "effect_id": effect_id,
+            "track_index": self.scene.ensure_effect_track(),
+            "start_time": start_time,
+            "duration": duration,
+            "in_point": 0.0,
+            "out_point": duration,
+        })
+        self.scene.notify_timeline_changed()
+
+    def get_effects_at(self, time_sec: float) -> list[str]:
+        return [
+            item.clip_data["effect_id"]
+            for item in self.scene.clip_items
+            if "effect_id" in item.clip_data
+            and item.clip_data["start_time"] <= time_sec
+            < item.clip_data["start_time"] + item.clip_data["duration"]
+        ]

@@ -1,11 +1,5 @@
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import (
-    QFrame,
-    QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QVBoxLayout,
-)
+from PyQt6.QtCore import QMimeData, Qt, pyqtSignal
+from PyQt6.QtWidgets import QAbstractItemView, QFrame, QLabel, QListWidget, QListWidgetItem, QVBoxLayout
 
 from src.processing.effects_catalog import AVAILABLE_EFFECTS
 
@@ -32,7 +26,7 @@ class EffectsPanelWidget(QFrame):
         lbl_title.setStyleSheet("color: #E0B0FF; font-weight: bold; font-size: 14px;")
         layout.addWidget(lbl_title)
 
-        self.list_widget = QListWidget()
+        self.list_widget = _EffectList()
         self.list_widget.setStyleSheet("""
             QListWidget {
                 background-color: #1A0C2E;
@@ -69,3 +63,17 @@ class EffectsPanelWidget(QFrame):
         effect_id = item.data(Qt.ItemDataRole.UserRole)
         if effect_id:
             self.effect_selected.emit(effect_id)
+
+class _EffectList(QListWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
+
+    def mimeData(self, items):
+        mime = QMimeData()
+        if items:
+            effect_id = items[0].data(Qt.ItemDataRole.UserRole)
+            mime.setData("application/x-pycut-effect", str(effect_id).encode("utf-8"))
+        return mime

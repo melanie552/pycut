@@ -4,7 +4,7 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QGraphicsLineItem, QGraphicsScene
 import math
 
-from src.ui.components.clip_item import ClipItem
+from src.ui.components.clip_item import ClipItem, EffectItem
 
 HEADER_WIDTH = 125
 RULER_HEIGHT = 28
@@ -70,7 +70,12 @@ class TimelineScene(QGraphicsScene):
 
     def add_track(self, track_type: str):
         """Ajoute autant de pistes vidéo (en haut) ou audio (en bas) que souhaité."""
-        if track_type == "video":
+        if track_type == "effect":
+            new_track = {"id": str(uuid.uuid4()), "name": "Effets", "type": "effect"}
+            self.tracks.insert(0, new_track)
+            for item in self.clip_items:
+                item.clip_data["track_index"] += 1
+        elif track_type == "video":
             video_count = sum(1 for t in self.tracks if t["type"] == "video")
             new_track = {
                 "id": str(uuid.uuid4()),
@@ -122,6 +127,8 @@ class TimelineScene(QGraphicsScene):
     def _find_split_target(self, time_sec: float, min_duration: float) -> ClipItem | None:
         def contains_cut(item: ClipItem) -> bool:
             c = item.clip_data
+            if "effect_id" in c:
+                return False
             start = float(c["start_time"])
             end = start + float(c["duration"])
             return (time_sec - start) >= min_duration and (end - time_sec) >= min_duration
@@ -176,6 +183,7 @@ class TimelineScene(QGraphicsScene):
             "duration": right_duration,
             "in_point": right_in,
             "out_point": max(right_in + right_duration, old_out),
+            "effects": list(left_data.get("effects", [])),
         }
         self.add_clip(right_data)
 
@@ -288,7 +296,8 @@ class TimelineScene(QGraphicsScene):
         super().mouseReleaseEvent(event)
 
     def add_clip(self, clip_data: dict):
-        item = ClipItem(
+        cls = EffectItem if clip_data.get("effect_id") else ClipItem
+        item = cls(
             clip_data,
             self.pps,
             self.tracks,
@@ -363,3 +372,10 @@ class TimelineScene(QGraphicsScene):
         self.clip_selected.emit(None)
         self.timeline_changed.emit()
         return True
+
+    def ensure_effect_track(self) -> int:
+        for i, t in enumerate(self.tracks):
+            if t.get("type") == "effect":
+                return i
+        self.add_track("effect")
+        return 0

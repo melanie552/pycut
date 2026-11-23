@@ -212,3 +212,36 @@ class ClipItem(QGraphicsRectItem):
             Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
             label,
         )
+
+        effects = self.clip_data.get("effects") or []
+        if effects:
+            painter.setPen(QColor("#F1C40F"))
+            painter.drawText(
+                rect.adjusted(6, 4, -6, -4),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+                "fx ×" + str(len(effects)),
+            )
+
+class EffectItem(ClipItem):
+    """Effet posé sur la timeline (orange)."""
+
+    def paint(self, painter: QPainter, option, widget=None):
+        rect = self.rect()
+        selected = self.isSelected()
+        color = QColor("#D35400")
+        if selected:
+            color = color.lighter(130)
+
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QBrush(color))
+        painter.setPen(QPen(QColor("#F1C40F") if selected else QColor("#F5B041"), 2 if selected else 1))
+        painter.drawRoundedRect(rect, 5, 5)
+
+        painter.setPen(QColor("white"))
+        painter.setFont(QFont("Sans", 9, QFont.Weight.Bold))
+        label = f"{self.clip_data['name']} ({self.clip_data['duration']:.1f}s)"
+        painter.drawText(
+            rect.adjusted(6, 4, -6, -4),
+            Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
+            label,
+        )

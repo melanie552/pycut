@@ -15,6 +15,7 @@ class TimelineView(QGraphicsView):
     """Vue graphique acceptant le drop de médias, la coupe (C) et la suppression au clavier."""
 
     media_dropped = pyqtSignal(str, int, float)
+    effect_dropped = pyqtSignal(str, float)
 
     def __init__(self, scene: TimelineScene, parent=None):
         super().__init__(scene, parent)
@@ -26,24 +27,46 @@ class TimelineView(QGraphicsView):
             "border: 1px solid #3A1F5D; border-radius: 6px; background-color: #1A0C2E;"
         )
 
+        _EFFECT_MIME = "application/x-pycut-effect"
+
+    def _accepts(self, mime) -> bool:
+        return (
+            mime.hasFormat("application/x-pycut-effect")
+            or mime.hasFormat("application/x-pycut-media")
+            or mime.hasUrls()
+        )
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat("application/x-pycut-media") or event.mimeData().hasUrls():
+        if self._accepts(event.mimeData()):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasFormat("application/x-pycut-media") or event.mimeData().hasUrls():
+        if self._accepts(event.mimeData()):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
+        mime = event.mimeData()
+
+        # Effet glissé depuis le panneau de droite
+        if mime.hasFormat("application/x-pycut-effect"):
+            effect_id = bytes(mime.data("application/x-pycut-effect")).decode("utf-8")
+            scene_pos = self.mapToScene(event.position().toPoint())
+            scene: TimelineScene = self.scene()
+            start_time = max(0.0, round((scene_pos.x() - HEADER_WIDTH) / scene.pps, 3))
+            event.acceptProposedAction()
+            self.effect_dropped.emit(effect_id, start_time)
+            return
+
+        # Média (vidéo / audio)
         file_path = None
-        if event.mimeData().hasFormat("application/x-pycut-media"):
-            file_path = bytes(event.mimeData().data("application/x-pycut-media")).decode("utf-8")
-        elif event.mimeData().hasUrls():
-            for url in event.mimeData().urls():
+        if mime.hasFormat("application/x-pycut-media"):
+            file_path = bytes(mime.data("application/x-pycut-media")).decode("utf-8")
+        elif mime.hasUrls():
+            for url in mime.urls():
                 candidate = url.toLocalFile()
                 if candidate.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mp3", ".wav")) or is_image(candidate):
                     file_path = candidate

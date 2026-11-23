@@ -163,6 +163,7 @@ class EditorView(QWidget):
     def _preview_media_file(self, file_path: str):
         self._active_timeline_clip = None
         self.player_widget.load_video(file_path, seek_ms=0, auto_play=True)
+        self.player_widget.set_effects([])
 
     def _on_timeline_clip_selected(self, clip_data: dict | None):
         if clip_data and clip_data.get("file_path"):
@@ -182,6 +183,7 @@ class EditorView(QWidget):
             )
 
     def _on_timeline_scrubbed(self, time_sec: float):
+        self._sync_effects(time_sec)
         clip = self.timeline_widget.get_clip_at(time_sec)
         if clip:
             self._activate_clip_at(
@@ -243,6 +245,7 @@ class EditorView(QWidget):
 
         if not reached_clip_end and not reached_media_end:
             self.timeline_widget.set_playhead_from_player(timeline_pos)
+            self._sync_effects(timeline_pos)
             # Un clip d'une piste plus haute démarre/est présent : il prend le dessus
             top = self.timeline_widget.get_clip_at(timeline_pos)
             if top is not None and top["id"] != clip["id"]:
@@ -396,4 +399,7 @@ class EditorView(QWidget):
         self.player_widget.stop_and_release()
 
     def _on_effect_selected(self, effect_id: str):
-        print(f"Effet sélectionné : {effect_id}")
+        pass
+
+    def _sync_effects(self, time_sec: float):
+        self.player_widget.set_effects(self.timeline_widget.get_effects_at(time_sec))
