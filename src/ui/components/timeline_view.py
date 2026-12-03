@@ -3,8 +3,10 @@ from PyQt6.QtWidgets import QGraphicsView, QMenu
 
 from src.playback.image_decoder import is_image
 from src.processing.effect_stack import EFFECTS_CLIPBOARD, is_adjustment_clip
+from src.processing.transitions import TRANSITIONS
 from src.ui.components.clip_item import ClipItem
-from src.ui.components.effects_panel import EFFECT_MIME, PRESET_MIME
+from src.ui.components.effects_panel import EFFECT_MIME, PRESET_MIME, TRANSITION_MIME
+from src.ui.components.transition_item import TransitionItem
 from src.ui.components.timeline_scene import (
     HEADER_WIDTH,
     RULER_HEIGHT,
@@ -19,6 +21,11 @@ class TimelineView(QGraphicsView):
     media_dropped = pyqtSignal(str, int, float)
     # (type "effect" | "preset", identifiant, temps, clip ciblé ou None)
     effect_dropped = pyqtSignal(str, str, float, object)
+    # (type de transition, piste, temps, clip ciblé ou None)
+    transition_dropped = pyqtSignal(str, int, float, object)
+    # (type de transition, clip, bord "start" | "end")
+    transition_requested = pyqtSignal(str, object, str)
+    snapping_toggled = pyqtSignal(bool)
 
     def __init__(self, scene: TimelineScene, parent=None):
         super().__init__(scene, parent)
@@ -35,6 +42,7 @@ class TimelineView(QGraphicsView):
         return (
             mime.hasFormat(EFFECT_MIME)
             or mime.hasFormat(PRESET_MIME)
+            or mime.hasFormat(TRANSITION_MIME)
             or mime.hasFormat("application/x-pycut-media")
             or mime.hasUrls()
         )
@@ -68,8 +76,11 @@ class TimelineView(QGraphicsView):
         if not self._accepts(mime):
             event.ignore()
             return
-        if self._is_effect_mime(mime):
-            self._set_highlight(self._clip_item_at(event.position().toPoint()))
+        if self._is_effect_mime(mime) or mime.hasFormat(TRANSITION_MIME):
+            item = self._clip_item_at(event.position().toPoint())
+            if item is not None and mime.hasFormat(TRANSITION_MIME) and is_adjustment_clip(item.clip_data):
+                item = None
+            self._set_highlight(item)
         event.acceptProposedAction()
 
     def dragLeaveEvent(self, event):
@@ -82,6 +93,20 @@ class TimelineView(QGraphicsView):
         scene: TimelineScene = self.scene()
         scene_pos = self.mapToScene(event.position().toPoint())
         start_time = max(0.0, round((scene_pos.x() - HEADER_WIDTH) / scene.pps, 3))
+
+        # Transition : posée sur le point de montage le plus proche
+        if mime.hasFormat(TRANSITION_MIME):
+            type_id = bytes(mime.data(TRANSITION_MIME)).decode("utf-8")
+            target = self._clip_item_at(event.position().toPoint())
+            raw_track = int((scene_pos.y() - RULER_HEIGHT) // TRACK_HEIGHT)
+            track_index = max(0, min(len(scene.tracks) - 1, raw_track))
+            event.acceptProposedAction()
+            exact_time = max(0.0, (scene_pos.x() - HEADER_WIDTH) / scene.pps)
+            self.transition_dropped.emit(
+                type_id, track_index, exact_time,
+                target.clip_data if target and not is_adjustment_clip(target.clip_data) else None,
+            )
+            return
 
         # Effet ou préréglage glissé depuis la bibliothèque : sur un clip, il
         # s'ajoute à sa pile ; ailleurs, il crée un calque d'effets.
@@ -146,6 +171,14 @@ class TimelineView(QGraphicsView):
         self.scene().notify_effects_modified(clip)
 
     def contextMenuEvent(self, event):
+        for it in self.items(event.pos()):
+            if isinstance(it, TransitionItem):
+                self.scene().clearSelection()
+                it.setSelected(True)
+                menu = QMenu(self)
+                menu.addAction("🗑  Supprimer la transition\tSuppr", self.scene().remove_selected_clip)
+                menu.exec(event.globalPos())
+                return
         item = self._clip_item_at(event.pos())
         if item is None:
             super().contextMenuEvent(event)
@@ -179,6 +212,16 @@ class TimelineView(QGraphicsView):
         a = fx_menu.addAction("Supprimer tous les effets", lambda: self._clear_effects(clip))
         a.setEnabled(bool(effects))
 
+        if not is_adjustment_clip(clip):
+            tr_menu = menu.addMenu("⧓  Transitions")
+            for edge, title in (("start", "Au début du clip"), ("end", "À la fin du clip")):
+                sub = tr_menu.addMenu(title)
+                for info in TRANSITIONS:
+                    sub.addAction(
+                        f"{info.icon}  {info.name}",
+                        lambda t=info.id, e=edge: self.transition_requested.emit(t, clip, e),
+                    )
+
         menu.addSeparator()
         label = "Supprimer le calque" if is_adjustment_clip(clip) else "Supprimer le clip"
         menu.addAction(f"🗑  {label}\tSuppr", scene.remove_selected_clip)
@@ -187,7 +230,23 @@ class TimelineView(QGraphicsView):
     def keyPressEvent(self, event):
         mods = event.modifiers()
         ctrl_shift = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
-        if (mods & ctrl_shift) == ctrl_shift and event.key() == Qt.Key.Key_C:
+        no_mods = not (
+            mods
+            & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier
+                | Qt.KeyboardModifier.MetaModifier
+            )
+        )
+        if event.key() == Qt.Key.Key_T and mods == Qt.KeyboardModifier.ControlModifier:
+            # Fondu enchaîné sur le point de montage le plus proche de la tête de lecture
+            scene = self.scene()
+            self.transition_dropped.emit("dissolve", -1, scene.playhead_time, None)
+        elif event.key() == Qt.Key.Key_S and no_mods:
+            scene = self.scene()
+            scene.snapping = not scene.snapping
+            self.snapping_toggled.emit(scene.snapping)
+        elif (mods & ctrl_shift) == ctrl_shift and event.key() == Qt.Key.Key_C:
             self.copy_effects()
         elif (mods & ctrl_shift) == ctrl_shift and event.key() == Qt.Key.Key_V:
             self.paste_effects()

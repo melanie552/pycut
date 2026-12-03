@@ -5,12 +5,15 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QGraphicsLineItem, QGraphicsScene
 import math
 
+from src.processing import transitions as trx
 from src.processing.effect_stack import is_adjustment_clip, normalize_clip
 from src.ui.components.clip_item import ClipItem, EffectItem
+from src.ui.components.transition_item import TransitionItem
 
 HEADER_WIDTH = 125
 RULER_HEIGHT = 28
 TRACK_HEIGHT = 52
+SNAP_PX = 8.0
 
 
 class TimelineScene(QGraphicsScene):
@@ -20,6 +23,7 @@ class TimelineScene(QGraphicsScene):
     clip_selected = pyqtSignal(object)
     timeline_changed = pyqtSignal()
     effects_modified = pyqtSignal(object)  # clip dont la pile d'effets a changé
+    transition_selected = pyqtSignal(object)  # transition sélectionnée (ou None)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -36,7 +40,12 @@ class TimelineScene(QGraphicsScene):
             {"id": str(uuid.uuid4()), "name": "Audio 1", "type": "audio"},
         ]
         self.clip_items: list[ClipItem] = []
+        self.transitions: list[dict] = []
+        self.transition_items: list[TransitionItem] = []
+        self.snapping = True  # magnétisme : les bords des clips s'aimantent
 
+        # Connecté en premier : les transitions sont recalées avant tout autre abonné
+        self.timeline_changed.connect(self.sync_transition_items)
         self.selectionChanged.connect(self._on_selection_changed)
         self._setup_playhead()
         self._update_scene_rect()
@@ -112,6 +121,7 @@ class TimelineScene(QGraphicsScene):
         self.pps = max(5.0, min(150.0, new_pps))
         for item in self.clip_items:
             item.update_geometry(self.pps, self.tracks)
+        self.sync_transition_items()
         self._update_scene_rect()
 
     def set_playhead_time(self, seconds: float):
@@ -127,9 +137,14 @@ class TimelineScene(QGraphicsScene):
 
     def _on_selection_changed(self):
         selected = self.selectedItems()
-        if selected and isinstance(selected[0], ClipItem):
+        if selected and isinstance(selected[0], TransitionItem):
+            self.clip_selected.emit(None)
+            self.transition_selected.emit(selected[0].transition)
+        elif selected and isinstance(selected[0], ClipItem):
+            self.transition_selected.emit(None)
             self.clip_selected.emit(selected[0].clip_data)
         else:
+            self.transition_selected.emit(None)
             self.clip_selected.emit(None)
 
     def _find_split_target(self, time_sec: float, min_duration: float) -> ClipItem | None:
@@ -197,6 +212,11 @@ class TimelineScene(QGraphicsScene):
         for inst in right_data.get("effects") or []:
             inst["uid"] = uuid.uuid4().hex
         self.add_clip(right_data)
+
+        # Une transition posée sur la fin du clip appartient désormais à la moitié droite
+        for tr in self.transitions:
+            if tr.get("clip_a") == left_data["id"]:
+                tr["clip_a"] = right_data["id"]
 
         self.clearSelection()
         right_item = self.clip_items[-1]
@@ -334,6 +354,8 @@ class TimelineScene(QGraphicsScene):
             if isinstance(item, ClipItem):
                 self.clip_items.remove(item)
                 self.removeItem(item)
+            elif isinstance(item, TransitionItem):
+                self.remove_transition(item.transition, notify=False)
         self.clip_selected.emit(None)
         self.timeline_changed.emit()
 
@@ -412,3 +434,109 @@ class TimelineScene(QGraphicsScene):
         if item is not None:
             item.update()
         self.effects_modified.emit(clip_data)
+
+    # Transitions
+
+    def clips_by_id(self) -> dict[str, dict]:
+        return {i.clip_data["id"]: i.clip_data for i in self.clip_items}
+
+    def transition_on_edge(self, clip_id: str, edge: str) -> dict | None:
+        """Transition déjà posée sur le début ("start") ou la fin ("end") d'un clip."""
+        key = "clip_b" if edge == "start" else "clip_a"
+        return next((t for t in self.transitions if t.get(key) == clip_id), None)
+
+    def add_transition(self, tr: dict):
+        self.transitions.append(tr)
+        self.timeline_changed.emit()
+        item = next((i for i in self.transition_items if i.transition is tr), None)
+        if item is not None:
+            self.clearSelection()
+            item.setSelected(True)
+
+    def remove_transition(self, tr: dict, notify: bool = True):
+        if tr in self.transitions:
+            self.transitions.remove(tr)
+        if notify:
+            self.timeline_changed.emit()
+        else:
+            self.sync_transition_items()
+
+    def notify_transition_edited(self, tr: dict):
+        self.timeline_changed.emit()
+
+    def sync_transition_items(self):
+        """Supprime les transitions devenues invalides et recale leurs blocs."""
+        clips = self.clips_by_id()
+        self.transitions = [t for t in self.transitions if trx.is_valid(t, clips)]
+        for tr in self.transitions:
+            tr["duration"] = round(
+                max(trx.MIN_TRANSITION_S, min(float(tr["duration"]), trx.max_duration(tr, clips))), 3
+            )
+
+        by_tr = {id(i.transition): i for i in self.transition_items}
+        kept: list[TransitionItem] = []
+        for tr in self.transitions:
+            item = by_tr.pop(id(tr), None)
+            if item is None:
+                item = TransitionItem(tr, HEADER_WIDTH, RULER_HEIGHT, TRACK_HEIGHT)
+                self.addItem(item)
+            win = trx.window(tr, clips)
+            item.update_geometry(win[0], win[1], trx.track_of(tr, clips), trx.cut_time(tr, clips), self.pps)
+            kept.append(item)
+        for orphan in by_tr.values():
+            if orphan.isSelected():
+                orphan.setSelected(False)
+            self.removeItem(orphan)
+        self.transition_items = kept
+
+    # Magnétisme
+
+    def snap_points(self, exclude=None) -> list[float]:
+        points = [HEADER_WIDTH, self._playhead_x()]
+        for item in self.clip_items:
+            if item is exclude or item.isSelected() and exclude is not None and exclude.isSelected():
+                continue
+            r = item.rect()
+            points.extend((r.left() + item.pos().x(), r.right() + item.pos().x()))
+        return points
+
+    def snap_offset(self, xs: list[float], exclude=None) -> float:
+        """Correction en x pour aimanter l'un des `xs` sur un bord proche (0 si rien)."""
+        if not self.snapping:
+            return 0.0
+        best = 0.0
+        best_dist = SNAP_PX + 1
+        for point in self.snap_points(exclude):
+            for x in xs:
+                d = abs(point - x)
+                if d < best_dist:
+                    best, best_dist = point - x, d
+        return best if best_dist <= SNAP_PX else 0.0
+
+    # État complet (annuler / rétablir)
+
+    def snapshot(self) -> dict:
+        return {
+            "tracks": copy.deepcopy(self.tracks),
+            "clips": [copy.deepcopy(i.clip_data) for i in self.clip_items],
+            "transitions": copy.deepcopy(self.transitions),
+        }
+
+    def restore(self, state: dict):
+        self.blockSignals(True)
+        self.clearSelection()
+        for item in self.clip_items:
+            self.removeItem(item)
+        for item in self.transition_items:
+            self.removeItem(item)
+        self.clip_items = []
+        self.transition_items = []
+        self.tracks = copy.deepcopy(state["tracks"])
+        self.transitions = copy.deepcopy(state.get("transitions") or [])
+        for clip in state["clips"]:
+            self.add_clip(copy.deepcopy(clip))
+        if self.selected_track_index is not None and self.selected_track_index >= len(self.tracks):
+            self.selected_track_index = None
+        self.sync_transition_items()
+        self._update_scene_rect()
+        self.blockSignals(False)

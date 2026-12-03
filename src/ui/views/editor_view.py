@@ -1,6 +1,6 @@
 from pathlib import Path
-from PyQt6.QtCore import QSize
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -104,8 +104,25 @@ class EditorView(QWidget):
         )
         btn_save.clicked.connect(self._save_project)
 
+        history_style = (
+            "QPushButton { background-color: #3A1F5D; color: white; border-radius: 4px;"
+            " padding: 6px 10px; font-weight: bold; }"
+            " QPushButton:disabled { color: #6E5A8A; }"
+        )
+        self.btn_undo = QPushButton("↶ Annuler")
+        self.btn_undo.setToolTip("Annuler (Ctrl+Z)")
+        self.btn_undo.setStyleSheet(history_style)
+        self.btn_undo.clicked.connect(self._undo)
+        self.btn_redo = QPushButton("↷ Rétablir")
+        self.btn_redo.setToolTip("Rétablir (Ctrl+Maj+Z ou Ctrl+Y)")
+        self.btn_redo.setStyleSheet(history_style)
+        self.btn_redo.clicked.connect(self._redo)
+
         top_bar.addWidget(btn_back)
         top_bar.addWidget(self.file_title)
+        top_bar.addSpacing(16)
+        top_bar.addWidget(self.btn_undo)
+        top_bar.addWidget(self.btn_redo)
         top_bar.addStretch()
         top_bar.addWidget(btn_save)
         top_bar.addWidget(btn_export)
@@ -134,6 +151,9 @@ class EditorView(QWidget):
 
         self.effects_panel.effect_selected.connect(self._on_effect_selected)
         self.effects_panel.preset_selected.connect(self._on_preset_selected)
+        self.effects_panel.transition_selected.connect(self._on_transition_chosen)
+        self.effect_controls.transition_changed.connect(self._on_transition_edited)
+        self.effect_controls.transition_removed.connect(self._on_transition_removed)
         self.effect_controls.effects_changed.connect(self._on_effects_edited)
         self.effect_controls.seek_requested.connect(self._seek_timeline)
         self.effect_controls.preset_saved.connect(self.effects_panel.refresh)
@@ -148,6 +168,22 @@ class EditorView(QWidget):
         self.timeline_widget.playhead_changed.connect(self._on_timeline_scrubbed)
         self.timeline_widget.scene.timeline_changed.connect(self._on_timeline_changed)
         self.timeline_widget.effects_modified.connect(self._on_effects_modified)
+        self.timeline_widget.transition_selected.connect(self._on_transition_selected)
+        self.timeline_widget.history_restored.connect(self._on_history_restored)
+        self.timeline_widget.history.changed.connect(self._update_history_buttons)
+        self.effect_controls.effects_changed.connect(self.timeline_widget.history.schedule)
+        self.effect_controls.structure_changed.connect(self.timeline_widget.history.schedule_now)
+
+        # Raccourcis valables partout dans l'éditeur
+        for seq, slot in (
+            (QKeySequence.StandardKey.Undo, self._undo),
+            (QKeySequence.StandardKey.Redo, self._redo),
+            (QKeySequence("Ctrl+Y"), self._redo),
+        ):
+            sc = QShortcut(seq, self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(slot)
+        self._update_history_buttons()
 
         self.player_widget.playback_tick.connect(self._on_player_tick)
         self.player_widget.play_requested.connect(self._start_timeline_playback)
@@ -165,6 +201,9 @@ class EditorView(QWidget):
     def _on_timeline_changed(self):
         """Une image étirée sur la timeline change la durée du lecteur."""
         # Clip déplacé, coupé ou étiré : les effets sous la tête de lecture peuvent changer
+        shown = self.effect_controls.transition()
+        if shown is not None and not any(shown is t for t in self.timeline_widget.scene.transitions):
+            self.effect_controls.set_transition(None)  # transition disparue (clips séparés)
         self.effect_controls.refresh()
         self._sync_effects(self.timeline_widget.get_playhead_time())
         clip = self._active_timeline_clip
@@ -372,7 +411,7 @@ class EditorView(QWidget):
         tracks = data.get("tracks") or []
         clips = data.get("clips") or []
         if tracks or clips:
-            self.timeline_widget.load_state(tracks, clips)
+            self.timeline_widget.load_state(tracks, clips, data.get("transitions") or [])
 
         video_path = data.get("video_path")
         if video_path:
@@ -396,6 +435,7 @@ class EditorView(QWidget):
         data["media_files"] = self.media_panel.get_media_paths()
         data["tracks"] = tracks
         data["clips"] = clips
+        data["transitions"] = self.timeline_widget.get_transitions()
         data["duration"] = total_duration
         save_project_file(self.file_path, data)
 
@@ -451,7 +491,10 @@ class EditorView(QWidget):
         self._export_dialog.setAutoClose(False)
         self._export_dialog.setAutoReset(False)
 
-        self._export_worker = ExportWorker(tracks, clips, total_duration, path, parent=self)
+        self._export_worker = ExportWorker(
+            tracks, clips, total_duration, path,
+            transitions=self.timeline_widget.get_transitions(), parent=self,
+        )
         self._export_worker.progress.connect(self._export_dialog.setValue)
         self._export_worker.finished_ok.connect(self._on_export_done)
         self._export_worker.failed.connect(self._on_export_failed)
@@ -514,12 +557,55 @@ class EditorView(QWidget):
             self.effect_controls.set_clip(clip)
         self._sync_effects(self.timeline_widget.get_playhead_time())
 
+    def _undo(self):
+        self.timeline_widget.undo()
+
+    def _redo(self):
+        self.timeline_widget.redo()
+
+    def _update_history_buttons(self):
+        history = self.timeline_widget.history
+        self.btn_undo.setEnabled(history.can_undo())
+        self.btn_redo.setEnabled(history.can_redo())
+
+    def _on_history_restored(self):
+        """Un état précédent a été restauré : tout ce qui pointait sur les anciens clips est rechargé."""
+        self.effect_controls.set_transition(None)
+        self.effect_controls.set_clip(None)
+        self._active_timeline_clip = None
+        self._on_timeline_scrubbed(self.timeline_widget.get_playhead_time())
+
+    def _on_transition_selected(self, tr: dict | None):
+        if tr is not None or self.effect_controls.transition() is not None:
+            self.effect_controls.set_transition(tr)
+
+    def _on_transition_chosen(self, type_id: str):
+        """Double-clic sur une transition : point de montage le plus proche de la tête de lecture."""
+        tw = self.timeline_widget
+        selected = tw.get_selected_clip()
+        track = int(selected["track_index"]) if selected and not is_adjustment_clip(selected) else -1
+        if tw.add_transition_near(type_id, tw.get_playhead_time(), track) is None:
+            QMessageBox.information(
+                self,
+                "PyCut",
+                "Aucun bord de clip près de la tête de lecture.\n"
+                "Placez-la sur une coupe, ou glissez la transition sur la timeline.",
+            )
+
+    def _on_transition_edited(self, tr: dict):
+        self.timeline_widget.scene.notify_transition_edited(tr)
+
+    def _on_transition_removed(self, tr: dict):
+        self.effect_controls.set_transition(None)
+        self.timeline_widget.scene.remove_transition(tr)
+
     def _sync_effects(self, time_sec: float):
-        """Calcule les effets à afficher à `time_sec` : ceux du clip affiché, puis les calques."""
+        """Calcule ce qu'il faut afficher à `time_sec` : effets du clip, transition, calques."""
         tw = self.timeline_widget
         adjustment = tw.get_adjustment_stack(time_sec)
         driver = self._active_timeline_clip
-        base = resolve_clip(driver, time_sec) + adjustment if driver else adjustment
+        clip_stack = resolve_clip(driver, time_sec) if driver else []
+        transition = tw.get_transition_frame(driver, time_sec) if driver else None
 
         overlay = None
         top = tw.get_clip_at(time_sec)
@@ -530,5 +616,5 @@ class EditorView(QWidget):
             and is_image(top["file_path"])
         ):
             overlay = resolve_clip(top, time_sec) + adjustment
-        self.player_widget.set_effects(base, overlay)
+        self.player_widget.set_effects(clip_stack, overlay, adjustment, transition)
         self.effect_controls.set_playhead(time_sec)

@@ -13,9 +13,11 @@ from PyQt6.QtWidgets import (
 
 from src.processing.effect_stack import delete_user_preset, list_presets
 from src.processing.effects_catalog import effects_by_category, get_effect_info
+from src.processing.transitions import TRANSITIONS, get_transition_info
 
 EFFECT_MIME = "application/x-pycut-effect"
 PRESET_MIME = "application/x-pycut-preset"
+TRANSITION_MIME = "application/x-pycut-transition"
 
 _ROLE_KIND = Qt.ItemDataRole.UserRole
 _ROLE_VALUE = Qt.ItemDataRole.UserRole + 1
@@ -31,6 +33,7 @@ class EffectsPanelWidget(QFrame):
 
     effect_selected = pyqtSignal(str)
     preset_selected = pyqtSignal(str)
+    transition_selected = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -87,6 +90,16 @@ class EffectsPanelWidget(QFrame):
         """Reconstruit l'arbre (appelé aussi après l'enregistrement d'un préréglage)."""
         self.tree.clear()
 
+        transitions_root = QTreeWidgetItem(["⧓  Transitions"])
+        transitions_root.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        self.tree.addTopLevelItem(transitions_root)
+        for info in TRANSITIONS:
+            item = QTreeWidgetItem([f"{info.icon}  {info.name}"])
+            item.setData(0, _ROLE_KIND, "transition")
+            item.setData(0, _ROLE_VALUE, info.id)
+            item.setToolTip(0, info.description)
+            transitions_root.addChild(item)
+
         presets_root = QTreeWidgetItem(["⭐  Préréglages"])
         presets_root.setFlags(Qt.ItemFlag.ItemIsEnabled)
         self.tree.addTopLevelItem(presets_root)
@@ -134,6 +147,13 @@ class EffectsPanelWidget(QFrame):
             if info:
                 params = ", ".join(p.label for p in info.params)
                 self.lbl_description.setText(f"<b>{info.name}</b> — {info.description}<br><i>{params}</i>")
+        elif kind == "transition":
+            info = get_transition_info(value)
+            if info:
+                self.lbl_description.setText(
+                    f"<b>{info.name}</b> — {info.description}<br>"
+                    "<i>Glissez-la sur la coupe entre deux clips, ou sur le bord d'un clip.</i>"
+                )
         elif kind == "preset":
             self.lbl_description.setText(f"<b>Préréglage « {value} »</b> — ajoute toute une pile d'effets d'un coup.")
 
@@ -143,6 +163,8 @@ class EffectsPanelWidget(QFrame):
             self.effect_selected.emit(value)
         elif kind == "preset":
             self.preset_selected.emit(value)
+        elif kind == "transition":
+            self.transition_selected.emit(value)
 
     def _show_context_menu(self, pos):
         item = self.tree.itemAt(pos)
@@ -150,7 +172,8 @@ class EffectsPanelWidget(QFrame):
             return
         kind, value = item.data(0, _ROLE_KIND), item.data(0, _ROLE_VALUE)
         menu = QMenu(self)
-        menu.addAction("Appliquer au clip sélectionné", lambda: self._on_item_double_clicked(item))
+        text = "Poser au point de montage le plus proche" if kind == "transition" else "Appliquer au clip sélectionné"
+        menu.addAction(text, lambda: self._on_item_double_clicked(item))
         if kind == "preset" and not dict(list_presets()).get(value, True):
             menu.addSeparator()
             menu.addAction("Supprimer ce préréglage", lambda: self._delete_preset(value))
@@ -180,4 +203,6 @@ class _EffectTree(QTreeWidget):
                 mime.setData(EFFECT_MIME, str(value).encode("utf-8"))
             elif kind == "preset":
                 mime.setData(PRESET_MIME, str(value).encode("utf-8"))
+            elif kind == "transition":
+                mime.setData(TRANSITION_MIME, str(value).encode("utf-8"))
         return mime

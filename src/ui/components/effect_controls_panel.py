@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QToolButton,
@@ -28,6 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.processing import effect_stack as fx
+from src.processing import transitions as trx
 from src.processing.effects_catalog import ParamDef, effects_by_category, get_effect_info
 from src.ui.components.effects_panel import EFFECT_MIME, PRESET_MIME
 
@@ -74,11 +76,14 @@ def _fmt_time(seconds: float) -> str:
 class _ParamRow(QWidget):
     """Une ligne de réglage pour un paramètre d'un effet."""
 
-    def __init__(self, panel: "EffectControlsPanel", instance: dict, pdef: ParamDef):
+    def __init__(
+        self, panel: "EffectControlsPanel", instance: dict, pdef: ParamDef, animatable: bool = True
+    ):
         super().__init__()
         self.panel = panel
         self.instance = instance
         self.pdef = pdef
+        self.animatable = animatable and pdef.animatable
         self._factor = 1.0 / pdef.step if pdef.step else 1.0
 
         row = QHBoxLayout(self)
@@ -140,6 +145,7 @@ class _ParamRow(QWidget):
             self.btn_key = self._small("◆", "Ajouter / supprimer une image clé à la tête de lecture", self._toggle_key)
             self.btn_next = self._small("▶", "Image clé suivante", self._go_next)
             for b in (self.btn_prev, self.btn_key, self.btn_next):
+                b.setVisible(self.animatable)
                 row.addWidget(b)
         else:
             self.btn_watch.setEnabled(False)
@@ -158,6 +164,10 @@ class _ParamRow(QWidget):
                     lambda i: self._commit(self.combo.itemData(i))
                 )
                 row.addWidget(self.combo, stretch=1)
+
+        if not animatable:  # réglage fixe (transition) : pas de chronomètre
+            self.btn_watch.hide()
+            label.setFixedWidth(100)
 
         self.refresh()
 
@@ -272,6 +282,23 @@ class _ParamRow(QWidget):
         self.panel.notify_changed(structure=False)
 
 
+class _ElidedLabel(QLabel):
+    """Libellé qui se raccourcit avec « … » au lieu de pousser les boutons hors du panneau."""
+
+    def __init__(self, text: str):
+        super().__init__(text)
+        self._full = text
+        self.setToolTip(text)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(30)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        elided = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, self.width())
+        if elided != self.text():
+            self.setText(elided)
+
+
 class _EffectCard(QFrame):
     """Carte repliable représentant une instance d'effet de la pile."""
 
@@ -305,7 +332,7 @@ class _EffectCard(QFrame):
         header.addWidget(chk)
 
         name = f"{info.icon}  {info.name}" if info else f"? {instance['effect_id']}"
-        lbl = QLabel(name)
+        lbl = _ElidedLabel(name)
         lbl.setStyleSheet(
             "color: %s; font-weight: bold;" % ("white" if enabled else "#7E6A99")
         )
@@ -342,6 +369,26 @@ class _EffectCard(QFrame):
         self.body.setEnabled(enabled)
         layout.addWidget(self.body)
 
+        self._index, self._count = index, count
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_menu)
+
+    def _show_menu(self, pos):
+        panel, inst = self.panel, self.instance
+        menu = QMenu(self)
+        enabled = inst.get("enabled", True)
+        menu.addAction("Contourner l'effet" if enabled else "Réactiver l'effet", lambda: self._toggle_enabled(not enabled))
+        a = menu.addAction("Monter", lambda: panel.move_effect(inst, -1))
+        a.setEnabled(self._index > 0)
+        a = menu.addAction("Descendre", lambda: panel.move_effect(inst, 1))
+        a.setEnabled(self._index < self._count - 1)
+        menu.addAction("Dupliquer", lambda: panel.duplicate_effect(inst))
+        menu.addAction("Copier cet effet", lambda: panel.copy_single_effect(inst))
+        menu.addAction("Réinitialiser les paramètres", lambda: panel.reset_effect(inst))
+        menu.addSeparator()
+        menu.addAction("🗑  Supprimer l'effet", lambda: panel.remove_effect(inst))
+        menu.exec(self.mapToGlobal(pos))
+
     def _btn(self, text: str, tip: str, slot) -> QToolButton:
         btn = QToolButton()
         btn.setText(text)
@@ -363,16 +410,122 @@ class _EffectCard(QFrame):
                 r.refresh()
 
 
+class _TransitionCard(QFrame):
+    """Réglages d'une transition : type, durée, lissage et paramètres propres."""
+
+    def __init__(self, panel: "EffectControlsPanel", tr: dict):
+        super().__init__()
+        self.panel = panel
+        self.tr = tr
+        info = trx.get_transition_info(tr.get("type", ""))
+        self.setObjectName("effectCard")
+        self.setStyleSheet(
+            "#effectCard { background-color: #25133E; border: 1px solid #ECF0F1; border-radius: 6px; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 8)
+        layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        name = f"{info.icon}  {info.name}" if info else "Transition"
+        lbl = _ElidedLabel(name)
+        lbl.setStyleSheet("color: white; font-weight: bold;")
+        header.addWidget(lbl, stretch=1)
+        btn_del = QToolButton()
+        btn_del.setText("✕")
+        btn_del.setToolTip("Supprimer la transition (Suppr)")
+        btn_del.setStyleSheet(_SMALL_BTN)
+        btn_del.clicked.connect(lambda: panel.transition_removed.emit(tr))
+        header.addWidget(btn_del)
+        layout.addLayout(header)
+
+        if tr.get("clip_a") and tr.get("clip_b"):
+            where = "Entre deux clips, centrée sur la coupe."
+        elif tr.get("clip_b"):
+            where = "Apparition depuis le noir, au début du clip."
+        else:
+            where = "Disparition vers le noir, à la fin du clip."
+        hint = QLabel(where)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #B892D6; font-size: 11px;")
+        layout.addWidget(hint)
+
+        self.combo_type = QComboBox()
+        self.combo_type.setStyleSheet(_INPUT_STYLE)
+        for t in trx.TRANSITIONS:
+            self.combo_type.addItem(f"{t.icon}  {t.name}", t.id)
+        self.combo_type.setCurrentIndex(max(0, self.combo_type.findData(tr.get("type"))))
+        self.combo_type.currentIndexChanged.connect(self._on_type_changed)
+        layout.addLayout(self._row("Type", self.combo_type))
+
+        self.spin_duration = QDoubleSpinBox()
+        self.spin_duration.setRange(trx.MIN_TRANSITION_S, trx.MAX_TRANSITION_S)
+        self.spin_duration.setDecimals(2)
+        self.spin_duration.setSingleStep(0.1)
+        self.spin_duration.setSuffix(" s")
+        self.spin_duration.setKeyboardTracking(False)
+        self.spin_duration.setStyleSheet(_INPUT_STYLE)
+        self.spin_duration.setValue(float(tr.get("duration", trx.DEFAULT_TRANSITION_S)))
+        self.spin_duration.valueChanged.connect(self._on_duration_changed)
+        layout.addLayout(self._row("Durée", self.spin_duration))
+
+        self.combo_easing = QComboBox()
+        self.combo_easing.setStyleSheet(_INPUT_STYLE)
+        for key, text in trx.EASINGS.items():
+            self.combo_easing.addItem(text, key)
+        self.combo_easing.setCurrentIndex(max(0, self.combo_easing.findData(tr.get("easing", "linear"))))
+        self.combo_easing.currentIndexChanged.connect(self._on_easing_changed)
+        layout.addLayout(self._row("Progression", self.combo_easing))
+
+        if info and info.params:
+            pseudo = {"params": tr.setdefault("params", info.defaults()), "keyframes": {}, "interp": {}}
+            for pdef in info.params:
+                layout.addWidget(_ParamRow(panel, pseudo, pdef, animatable=False))
+
+    def _row(self, text: str, widget: QWidget) -> QHBoxLayout:
+        row = QHBoxLayout()
+        lbl = QLabel(text)
+        lbl.setStyleSheet("color: #E0D0F0; font-size: 11px;")
+        lbl.setFixedWidth(100)
+        row.addWidget(lbl)
+        row.addWidget(widget, stretch=1)
+        return row
+
+    def _on_type_changed(self, index: int):
+        trx.set_transition_type(self.tr, self.combo_type.itemData(index))
+        self.panel.notify_changed(structure=True)
+
+    def _on_duration_changed(self, value: float):
+        self.tr["duration"] = float(value)
+        self.panel.notify_changed(structure=False)
+
+    def _on_easing_changed(self, index: int):
+        self.tr["easing"] = self.combo_easing.itemData(index)
+        self.panel.notify_changed(structure=False)
+
+    def sync_display(self):
+        """La durée a pu être limitée par la timeline (clips trop courts) ou étirée à la souris."""
+        if not self.spin_duration.hasFocus():
+            self.spin_duration.blockSignals(True)
+            self.spin_duration.setValue(float(self.tr.get("duration", 0.0)))
+            self.spin_duration.blockSignals(False)
+
+
 class EffectControlsPanel(QFrame):
-    """Inspecteur de la pile d'effets du clip sélectionné."""
+    """Inspecteur de la pile d'effets du clip sélectionné, ou d'une transition."""
 
     effects_changed = pyqtSignal()
+    structure_changed = pyqtSignal()  # effet ajouté, supprimé, déplacé, activé...
     seek_requested = pyqtSignal(float)  # temps de timeline
     preset_saved = pyqtSignal()
+    transition_changed = pyqtSignal(object)
+    transition_removed = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._clip: dict | None = None
+        self._transition: dict | None = None
+        self._transition_card: _TransitionCard | None = None
         self._timeline_time = 0.0
         self._cards: list[_EffectCard] = []
         self._collapsed: set[str] = set()
@@ -501,11 +654,23 @@ class EffectControlsPanel(QFrame):
     # API publique
 
     def set_clip(self, clip: dict | None):
-        if clip is self._clip:
+        if clip is self._clip and (clip is None or self._transition is None):
             return
         self._clip = clip
         if clip is not None:
+            self._transition = None
             clip["effects"] = fx.normalize_effects(clip.get("effects"))
+        self._rebuild()
+
+    def transition(self) -> dict | None:
+        return self._transition
+
+    def set_transition(self, tr: dict | None):
+        if tr is self._transition:
+            return
+        self._transition = tr
+        if tr is not None:
+            self._clip = None
         self._rebuild()
 
     def set_playhead(self, timeline_time: float):
@@ -530,6 +695,10 @@ class EffectControlsPanel(QFrame):
         self.notify_changed(structure=True)
         return True
 
+    def copy_single_effect(self, instance: dict):
+        fx.EFFECTS_CLIPBOARD.copy([instance])
+        self._update_buttons()
+
     def copy_effects(self):
         if self._effects():
             fx.EFFECTS_CLIPBOARD.copy(self._effects())
@@ -550,6 +719,10 @@ class EffectControlsPanel(QFrame):
 
     def refresh(self):
         """La pile a été modifiée ailleurs (timeline, menu contextuel)."""
+        if self._transition is not None:
+            if self._transition_card is not None:
+                self._transition_card.sync_display()
+            return
         self._rebuild()
 
     # Opérations sur une carte
@@ -583,7 +756,14 @@ class EffectControlsPanel(QFrame):
     def notify_changed(self, structure: bool):
         if structure:
             self._rebuild()
-        self.effects_changed.emit()
+        if self._transition is not None:
+            self.transition_changed.emit(self._transition)
+            if self._transition_card is not None:
+                self._transition_card.sync_display()
+        else:
+            self.effects_changed.emit()
+        if structure:
+            self.structure_changed.emit()
 
     # Construction de l'interface
 
@@ -611,12 +791,19 @@ class EffectControlsPanel(QFrame):
             card.setParent(None)
             card.deleteLater()
         self._cards.clear()
+        self._transition_card = None
         while self.cards_layout.count():
             item = self.cards_layout.takeAt(0)
             if item.widget():
+                item.widget().hide()  # masqué tout de suite, détruit au prochain tour de boucle
                 item.widget().deleteLater()
 
-        if self._clip is None:
+        if self._transition is not None:
+            self.lbl_clip.setText("<b>Transition</b>")
+            self._transition_card = _TransitionCard(self, self._transition)
+            self.cards_layout.addWidget(self._transition_card)
+            hint = None
+        elif self._clip is None:
             self.lbl_clip.setText("<i>Aucun clip sélectionné</i>")
             hint = QLabel(
                 "Sélectionnez un clip ou un calque d'effets dans la timeline pour régler ses effets."

@@ -3,12 +3,14 @@ from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import QGraphicsItem, QGraphicsRectItem
 
 from src.playback.image_decoder import is_image
+from src.playback.media_info import get_media_duration
 from src.processing.effect_stack import is_adjustment_clip, stack_keyframe_times
 from src.processing.effects_catalog import get_effect_info
 
-EDGE_GRAB_PX = 8  # largeur de la zone de saisie sur les bords d'une image
+EDGE_GRAB_PX = 8  # largeur de la zone de saisie sur les bords d'un clip
 MIN_IMAGE_DURATION_S = 0.2
-RESIZE_STEP_S = 0.1  # pas d'arrondi pendant l'étirement
+RESIZE_STEP_S = 0.1  # pas d'arrondi pendant l'étirement (images, calques)
+TRIM_STEP_S = 0.04  # pas d'arrondi pendant le rognage d'une vidéo (1 image à 25 i/s)
 
 
 class ClipItem(QGraphicsRectItem):
@@ -31,12 +33,15 @@ class ClipItem(QGraphicsRectItem):
         self.ruler_height = ruler_height
         self.track_height = track_height
 
-        # Étirement : images et calques d'effets (une vidéo est limitée par sa durée source)
-        self._resizable = is_adjustment_clip(clip_data) or is_image(clip_data.get("file_path", ""))
+        # Tous les clips se rognent par leurs bords. Une vidéo ou un son est limité
+        # par la durée de son média ; une image ou un calque s'étire librement.
+        self._is_media = not is_adjustment_clip(clip_data) and not is_image(clip_data.get("file_path", ""))
+        self._resizable = True
         self._resize_edge: str | None = None
         self._resize_origin_x = 0.0
         self._orig_start = 0.0
         self._orig_duration = 0.0
+        self._orig_in = 0.0
 
         self.setAcceptHoverEvents(True)
         self.setFlags(
@@ -94,24 +99,46 @@ class ClipItem(QGraphicsRectItem):
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         super().hoverLeaveEvent(event)
 
-    def _apply_resize(self, scene_x: float):
-        delta = (scene_x - self._resize_origin_x) / self.pps
-        delta = round(delta / RESIZE_STEP_S) * RESIZE_STEP_S
+    def _media_duration(self) -> float:
+        if "media_duration" not in self.clip_data:
+            self.clip_data["media_duration"] = get_media_duration(self.clip_data["file_path"])
+        return float(self.clip_data["media_duration"])
 
+    def _apply_resize(self, scene_x: float):
         orig_end = self._orig_start + self._orig_duration
+        edge_time = orig_end if self._resize_edge == "right" else self._orig_start
+        edge_x = self.header_width + edge_time * self.pps + (scene_x - self._resize_origin_x)
+
+        scene = self.scene()
+        snap = scene.snap_offset([edge_x], exclude=self) if scene and hasattr(scene, "snap_offset") else 0.0
+        delta = (edge_x + snap - self.header_width) / self.pps - edge_time
+        if not snap:
+            step = TRIM_STEP_S if self._is_media else RESIZE_STEP_S
+            delta = round(delta / step) * step
+
+        in_point = self._orig_in
         if self._resize_edge == "right":
             new_start = self._orig_start
             new_duration = max(MIN_IMAGE_DURATION_S, self._orig_duration + delta)
+            if self._is_media:
+                new_duration = min(new_duration, self._media_duration() - in_point)
         else:  # bord gauche : le début bouge, la fin reste fixe
-            new_start = self._orig_start + delta
-            new_start = max(0.0, min(new_start, orig_end - MIN_IMAGE_DURATION_S))
+            lower = 0.0
+            if self._is_media:
+                # Impossible de remonter avant le début du média
+                lower = max(0.0, self._orig_start - self._orig_in)
+            new_start = max(lower, min(self._orig_start + delta, orig_end - MIN_IMAGE_DURATION_S))
             new_duration = orig_end - new_start
+            if self._is_media:
+                in_point = self._orig_in + (new_start - self._orig_start)
 
         self.clip_data["start_time"] = round(new_start, 3)
         self.clip_data["duration"] = round(new_duration, 3)
-        in_point = float(self.clip_data.get("in_point", 0.0))
+        self.clip_data["in_point"] = round(in_point, 3)
         self.clip_data["out_point"] = round(in_point + new_duration, 3)
         self.update_geometry()
+        if scene and hasattr(scene, "sync_transition_items"):
+            scene.sync_transition_items()
 
         scene = self.scene()
         if scene and hasattr(scene, "ensure_time_capacity"):
@@ -130,6 +157,7 @@ class ClipItem(QGraphicsRectItem):
                 self._resize_origin_x = event.scenePos().x()
                 self._orig_start = float(self.clip_data["start_time"])
                 self._orig_duration = float(self.clip_data["duration"])
+                self._orig_in = float(self.clip_data.get("in_point", 0.0))
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
                 event.accept()
                 return
@@ -176,6 +204,22 @@ class ClipItem(QGraphicsRectItem):
 
         if self.scene() and hasattr(self.scene(), "notify_timeline_changed"):
             self.scene().notify_timeline_changed()
+
+    def itemChange(self, change, value):
+        # Magnétisme pendant le déplacement : le début ou la fin du clip
+        # s'aimante sur les bords des autres clips et sur la tête de lecture.
+        if (
+            change == QGraphicsItem.GraphicsItemChange.ItemPositionChange
+            and not self._resize_edge
+            and self.scene() is not None
+            and hasattr(self.scene(), "snap_offset")
+        ):
+            r = self.rect()
+            start_x = r.left() + value.x()
+            corr = self.scene().snap_offset([start_x, start_x + r.width()], exclude=self)
+            min_dx = self.header_width - r.left()  # pas avant 0 s
+            return QPointF(max(min_dx, value.x() + corr), value.y())
+        return super().itemChange(change, value)
 
     def _track_accepts(self, track_index: int) -> bool:
         if not (0 <= track_index < len(self.tracks)):

@@ -12,6 +12,8 @@ from src.processing.effect_stack import (
     render as render_effects,
     resolve_clip,
 )
+from src.processing.frame_source import FrameSource, fit_frame
+from src.processing import transitions as trx
 
 SAMPLE_RATE = 44100
 CHANNELS = 2
@@ -22,58 +24,19 @@ def _even(n: int) -> int:
     return max(2, int(n) // 2 * 2)
 
 
-def _fit_frame(frame_bgr: np.ndarray, width: int, height: int) -> np.ndarray:
-    """Redimensionne en gardant le ratio (bandes noires si besoin)."""
-    h, w = frame_bgr.shape[:2]
-    scale = min(width / w, height / h)
-    nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
-    resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
-    canvas = np.zeros((height, width, 3), dtype=np.uint8)
-    x, y = (width - nw) // 2, (height - nh) // 2
-    canvas[y : y + nh, x : x + nw] = resized
-    return canvas
-
-
-class _ClipReader:
-    """Lit séquentiellement les frames d'un clip vidéo avec OpenCV."""
-
-    def __init__(self, path: str):
-        self.cap = cv2.VideoCapture(path)
-        self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
-        self.last_idx = -1
-        self.last_frame: np.ndarray | None = None
-
-    def frame_at(self, media_sec: float) -> np.ndarray | None:
-        target = max(0, int(round(media_sec * self.fps)))
-        if target == self.last_idx and self.last_frame is not None:
-            return self.last_frame
-        if self.last_idx < 0 or target < self.last_idx or target - self.last_idx > 5:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, target)
-            self.last_idx = target - 1
-        frame = None
-        while self.last_idx < target:
-            ok, f = self.cap.read()
-            if not ok:
-                return self.last_frame
-            frame = f
-            self.last_idx += 1
-        if frame is not None:
-            self.last_frame = frame
-        return self.last_frame
-
-    def release(self):
-        self.cap.release()
-
-
 class ExportWorker(QThread):
     progress = pyqtSignal(int)      # 0..100
     finished_ok = pyqtSignal(str)   # chemin du fichier
     failed = pyqtSignal(str)
 
-    def __init__(self, tracks, clips, total_duration, output_path, fps=30, parent=None):
+    def __init__(self, tracks, clips, total_duration, output_path, fps=30, transitions=None, parent=None):
         super().__init__(parent)
         self.tracks = tracks
         self.clips = [normalize_clip(dict(c)) for c in clips]
+        self.clips_by_id = {c.get("id"): c for c in self.clips}
+        self.transitions = [
+            t for t in (transitions or []) if trx.is_valid(t, self.clips_by_id)
+        ]
         self.total_duration = float(total_duration)
         self.output_path = str(output_path)
         self.fps = fps
@@ -101,6 +64,15 @@ class ExportWorker(QThread):
             return None
         cands.sort(key=lambda c: (c["track_index"], c["start_time"]))
         return cands[0]
+
+    def _clip_frame(self, source, clip, t, width, height, slot) -> np.ndarray:
+        """Image d'un clip à `t` (au-delà de ses bornes pendant une transition), effets appliqués."""
+        f = source.frame(clip["file_path"], trx.clip_source_time(clip, t), slot)
+        if f is None:
+            return np.zeros((height, width, 3), dtype=np.uint8)
+        # Effets du clip à sa résolution d'origine, puis mise au format de sortie
+        f = render_effects(f, resolve_clip(clip, t))
+        return fit_frame(f, width, height)
 
     def _decode_clip_audio(self, clip: dict) -> np.ndarray | None:
         """PCM int16 stéréo 44.1 kHz du clip, déjà coupé sur [in_point, in_point+duration]."""
@@ -154,7 +126,7 @@ class ExportWorker(QThread):
 
     # ---------------------------------------------------------------- run
     def run(self):
-        readers: dict[str, _ClipReader] = {}
+        source = FrameSource()
         container = None
         try:
             video_clips = [c for c in self.clips if self._is_video_clip(c)]
@@ -224,15 +196,18 @@ class ExportWorker(QThread):
                 clip = self._video_clip_at(t, video_clips)
                 img = black
                 if clip is not None:
-                    reader = readers.get(clip["file_path"])
-                    if reader is None:
-                        reader = readers[clip["file_path"]] = _ClipReader(clip["file_path"])
-                    media_t = float(clip.get("in_point", 0.0)) + (t - float(clip["start_time"]))
-                    f = reader.frame_at(media_t)
-                    if f is not None:
-                        # Effets du clip à sa résolution d'origine, puis mise au format de sortie
-                        f = render_effects(f, resolve_clip(clip, t))
-                        img = _fit_frame(f, width, height)
+                    img = self._clip_frame(source, clip, t, width, height, "main")
+                    act = trx.find_active(self.transitions, self.clips_by_id, clip, t)
+                    if act is not None:
+                        other = (
+                            self._clip_frame(source, act.other, t, width, height, "other")
+                            if act.other else black
+                        )
+                        a, b = (img, other) if act.driver_is_a else (other, img)
+                        img = trx.blend(
+                            act.transition.get("type", "dissolve"), a, b, act.progress,
+                            act.transition.get("params") or {},
+                        )
 
                 # Calques d'effets : ils agissent sur l'image composée (bandes noires comprises)
                 layers = adjustment_stack(self.clips, t)
@@ -265,8 +240,7 @@ class ExportWorker(QThread):
         except Exception as exc:
             self.failed.emit(f"Erreur pendant l'export : {exc}")
         finally:
-            for r in readers.values():
-                r.release()
+            source.release()
             if container is not None:
                 try:
                     container.close()

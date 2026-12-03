@@ -1,31 +1,18 @@
 import os
 import uuid
-import cv2
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QMessageBox
 
-from src.playback.image_decoder import DEFAULT_IMAGE_DURATION_S, is_image
+from src.playback.image_decoder import is_image
+from src.playback.media_info import get_media_duration
 from src.ui.components.timeline_scene import TimelineScene
 from src.ui.components.timeline_view import TimelineView
 from src.processing import effect_stack as fx
 from src.processing.effects_catalog import get_effect_info
+from src.processing import transitions as trx
+from src.ui.components.timeline_history import TimelineHistory
 
 ADJUSTMENT_DEFAULT_DURATION_S = 5.0
-
-def get_media_duration(file_path: str) -> float:
-    """Récupère la durée d'un média en secondes via OpenCV (durée par défaut pour une image)."""
-    if is_image(file_path):
-        return DEFAULT_IMAGE_DURATION_S
-    cap = cv2.VideoCapture(file_path)
-    if not cap.isOpened():
-        return 5.0
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-    cap.release()
-    if fps and fps > 0 and frame_count > 0:
-        return round(frame_count / fps, 3)
-    return 5.0
-
 
 class TimelineWidget(QFrame):
     """Composant complet de la timeline (ajout de pistes, zoom, coupe, tête de lecture)."""
@@ -34,6 +21,8 @@ class TimelineWidget(QFrame):
     clip_selected = pyqtSignal(object)
     media_imported_by_drop = pyqtSignal(str)
     effects_modified = pyqtSignal(object)  # clip dont la pile d'effets a changé
+    transition_selected = pyqtSignal(object)
+    history_restored = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -92,6 +81,13 @@ class TimelineWidget(QFrame):
         btn_zoom_in.setToolTip("Zoomer")
         btn_zoom_in.clicked.connect(lambda: self.scene.set_zoom(self.scene.pps + 8.0))
 
+        self.btn_snap = QPushButton("🧲")
+        self.btn_snap.setCheckable(True)
+        self.btn_snap.setChecked(True)
+        self.btn_snap.setToolTip("Magnétisme : aimanter les clips entre eux et sur la tête de lecture (S)")
+        self.btn_snap.setStyleSheet(btn_style + "QPushButton:checked { background-color: #9B59B6; }")
+        self.btn_snap.toggled.connect(self._set_snapping)
+
         btn_split = QPushButton("✂ Couper")
         btn_split.setStyleSheet(btn_style)
         btn_split.setToolTip("Couper le clip à la tête de lecture (C)")
@@ -115,6 +111,7 @@ class TimelineWidget(QFrame):
         toolbar.addWidget(btn_add_fx)
         toolbar.addWidget(btn_remove_track)
         toolbar.addStretch()
+        toolbar.addWidget(self.btn_snap)
         toolbar.addWidget(btn_zoom_out)
         toolbar.addWidget(btn_zoom_in)
         toolbar.addWidget(btn_split)
@@ -130,6 +127,74 @@ class TimelineWidget(QFrame):
         self.scene.playhead_moved.connect(self._on_playhead_moved)
         self.scene.clip_selected.connect(self.clip_selected.emit)
         self.scene.effects_modified.connect(self.effects_modified.emit)
+        self.scene.transition_selected.connect(self.transition_selected.emit)
+        self.view.transition_dropped.connect(self._on_transition_dropped)
+        self.view.transition_requested.connect(
+            lambda type_id, clip, edge: self.add_transition_on_edge(type_id, clip, edge)
+        )
+        self.view.snapping_toggled.connect(self.btn_snap.setChecked)
+
+        self.history = TimelineHistory(self.scene, self)
+        self.scene.timeline_changed.connect(self.history.schedule_now)
+        self.scene.effects_modified.connect(self.history.schedule_now)
+        self.history.restored.connect(self._on_history_restored)
+        self._scrolled_once = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._scrolled_once:
+            self._scrolled_once = True
+            QTimer.singleShot(0, self.scroll_to_start)
+
+    def scroll_to_start(self):
+        self.view.horizontalScrollBar().setValue(0)
+
+    def _set_snapping(self, enabled: bool):
+        self.scene.snapping = bool(enabled)
+
+    def undo(self) -> bool:
+        return self._keeping_selection(self.history.undo)
+
+    def redo(self) -> bool:
+        return self._keeping_selection(self.history.redo)
+
+    def _keeping_selection(self, action) -> bool:
+        """Annuler/rétablir recrée les éléments : on resélectionne le même clip ou la même transition."""
+        key = None
+        for item in self.scene.selectedItems():
+            if hasattr(item, "clip_data"):
+                key = ("clip", item.clip_data.get("id"))
+            elif hasattr(item, "transition"):
+                key = ("transition", item.transition.get("id"))
+            break
+        done = action()
+        if done and key:
+            items = self.scene.clip_items if key[0] == "clip" else self.scene.transition_items
+            for item in items:
+                data = item.clip_data if key[0] == "clip" else item.transition
+                if data.get("id") == key[1]:
+                    item.setSelected(True)
+                    break
+        return done
+
+    def get_transition_frame(self, clip: dict, time_sec: float):
+        """Transition en cours sur `clip` à `time_sec`, au format attendu par le lecteur."""
+        act = trx.find_active(self.scene.transitions, self.scene.clips_by_id(), clip, time_sec)
+        if act is None:
+            return None
+        other = act.other
+        return trx.TransitionFrame(
+            act.transition.get("type", "dissolve"),
+            round(act.progress, 3),
+            tuple(sorted((act.transition.get("params") or {}).items())),
+            other.get("file_path") if other else None,
+            round(trx.clip_source_time(other, time_sec), 3) if other else 0.0,
+            tuple(fx.resolve_clip(other, time_sec)) if other else (),
+            act.driver_is_a,
+        )
+
+    def _on_history_restored(self):
+        self.history_restored.emit()
 
     def split_at_playhead(self) -> bool:
         return self.scene.split_at(self.scene.playhead_time)
@@ -152,8 +217,10 @@ class TimelineWidget(QFrame):
             "duration": duration,
             "in_point": 0.0,
             "out_point": duration,
+            "media_duration": duration,
         }
         self.scene.add_clip(clip_data)
+        self.scene.notify_timeline_changed()
         self.media_imported_by_drop.emit(file_path)
 
     def _on_playhead_moved(self, seconds: float):
@@ -214,12 +281,87 @@ class TimelineWidget(QFrame):
         clips = [dict(item.clip_data) for item in self.scene.clip_items]
         return list(self.scene.tracks), clips, self.get_total_duration()
 
-    def load_state(self, tracks: list[dict], clips: list[dict]):
+    def get_transitions(self) -> list[dict]:
+        return [dict(t) for t in self.scene.transitions]
+
+    def load_state(self, tracks: list[dict], clips: list[dict], transitions: list[dict] | None = None):
         if tracks:
             self.scene.tracks = tracks
         for clip in clips:
             self.scene.add_clip(dict(clip))
+        self.scene.transitions = [dict(t) for t in transitions or []]
+        self.scene.sync_transition_items()
         self.scene._update_scene_rect()
+        self.history.reset()
+        QTimer.singleShot(0, self.scroll_to_start)
+
+    def _media_clip_at_edge(self, track_index: int, time_sec: float, edge: str) -> dict | None:
+        """Clip média de la piste dont le bord `edge` est à `time_sec` (± tolérance)."""
+        for c in self._media_clips():
+            if int(c["track_index"]) != track_index:
+                continue
+            t = float(c["start_time"]) + (float(c["duration"]) if edge == "end" else 0.0)
+            if abs(t - time_sec) <= trx.EDIT_POINT_TOLERANCE:
+                return c
+        return None
+
+    def add_transition_on_edge(self, type_id: str, clip: dict, edge: str) -> dict | None:
+        """Pose (ou remplace) une transition sur le début ou la fin de `clip`."""
+        if trx.get_transition_info(type_id) is None or fx.is_adjustment_clip(clip):
+            return None
+        existing = self.scene.transition_on_edge(clip["id"], edge)
+        if existing is not None:
+            trx.set_transition_type(existing, type_id)
+            self.scene.notify_transition_edited(existing)
+            for item in self.scene.transition_items:
+                if item.transition is existing:
+                    self.scene.clearSelection()
+                    item.setSelected(True)
+            return existing
+        track = int(clip["track_index"])
+        if edge == "end":
+            a = clip
+            b = self._media_clip_at_edge(track, float(clip["start_time"]) + float(clip["duration"]), "start")
+        else:
+            b = clip
+            a = self._media_clip_at_edge(track, float(clip["start_time"]), "end")
+        tr = trx.new_transition(type_id, a["id"] if a else None, b["id"] if b else None)
+        self.scene.add_transition(tr)
+        return tr
+
+    def _on_transition_dropped(self, type_id: str, track_index: int, time_sec: float, target: dict | None):
+        self.add_transition_near(type_id, time_sec, track_index, target)
+
+    def add_transition_near(
+        self, type_id: str, time_sec: float, track_index: int = -1, clip: dict | None = None
+    ) -> dict | None:
+        """Pose une transition sur le bord de clip le plus proche de `time_sec`.
+
+        Sur un clip ciblé, on prend son bord le plus proche ; sinon on cherche
+        un point de montage proche sur la piste (ou sur toutes si track_index < 0).
+        """
+        if clip is not None:
+            candidates = [clip]
+            max_dist = float("inf")
+        else:
+            candidates = [
+                c for c in self._media_clips()
+                if track_index < 0 or int(c["track_index"]) == track_index
+            ]
+            max_dist = max(1.0, 40.0 / self.scene.pps)
+        best = None
+        for c in candidates:
+            start = float(c["start_time"])
+            end = start + float(c["duration"])
+            for edge, t in (("start", start), ("end", end)):
+                d = abs(t - time_sec)
+                # À distance égale, on préfère une coupe entre deux clips
+                key = (d, 0 if self._media_clip_at_edge(int(c["track_index"]), t, "start" if edge == "end" else "end") else 1)
+                if d <= max_dist and (best is None or key < best[0]):
+                    best = (key, c, edge)
+        if best is None:
+            return None
+        return self.add_transition_on_edge(type_id, best[1], best[2])
 
     def _on_remove_track_clicked(self):
         target_idx = self.scene.selected_track_index

@@ -28,6 +28,7 @@ def default_project_data(name: str) -> dict[str, Any]:
         "media_files": [],
         "tracks": [],
         "clips": [],
+        "transitions": [],
         "duration": 0.0,
     }
 

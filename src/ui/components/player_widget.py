@@ -17,6 +17,8 @@ import cv2
 import numpy as np
 
 from src.processing.effect_stack import render as render_effects
+from src.processing.frame_source import FrameSource, fit_frame
+from src.processing.transitions import TransitionFrame, blend
 from src.playback.audio_mixer_stream import AudioMixerStream
 from src.playback.image_decoder import ImageDecoder, is_image, load_qimage
 from src.playback.master_clock import MasterClock
@@ -121,6 +123,9 @@ class PlayerWidget(QWidget):
         
         self._effects: list = []  # pile résolue appliquée à l'image principale
         self._overlay_effects: list = []  # pile résolue appliquée au calque image
+        self._post_effects: list = []  # calques d'effets, appliqués après la transition
+        self._transition: TransitionFrame | None = None
+        self._frame_source = FrameSource()  # lit l'autre clip d'une transition
         self._fx_bypass = False
         self._raw_image: QImage | None = None  # dernière image décodée, avant effets
         self._raw_smooth = False
@@ -286,15 +291,33 @@ class PlayerWidget(QWidget):
         if self.is_playing() and not self._in_black_screen:
             self.audio_stream.play()
 
-    def set_effects(self, effects: list, overlay_effects: list | None = None):
-        """Piles résolues (voir effect_stack.resolve) pour l'image principale et le calque image."""
+    def set_effects(
+        self,
+        effects: list,
+        overlay_effects: list | None = None,
+        post_effects: list | None = None,
+        transition: TransitionFrame | None = None,
+    ):
+        """Ce qu'il faut appliquer à l'image affichée.
+
+        effects : pile du clip affiché ; transition : mélange avec l'autre clip ;
+        post_effects : calques d'effets (après la transition) ; overlay_effects :
+        pile complète du calque image éventuel.
+        """
         effects = list(effects or [])
         overlay_effects = list(overlay_effects or [])
-        base_changed = effects != self._effects
+        post_effects = list(post_effects or [])
+        base_changed = (
+            effects != self._effects
+            or post_effects != self._post_effects
+            or transition != self._transition
+        )
         overlay_changed = overlay_effects != self._overlay_effects
         if not base_changed and not overlay_changed:
             return
         self._effects = effects
+        self._post_effects = post_effects
+        self._transition = transition
         self._overlay_effects = overlay_effects
         if overlay_changed:
             if self.clock.is_running and time.monotonic() - self._last_overlay_render < 1 / 30:
@@ -326,7 +349,28 @@ class PlayerWidget(QWidget):
             max(64, int(self.video_surface.height() * ratio)),
         )
 
-    def _apply_effects(self, image: QImage, stack: list) -> QImage:
+    def _compose(self, frame: np.ndarray, stack: list, post: list, transition) -> np.ndarray:
+        bypass = self._fx_bypass
+        if not bypass:
+            frame = render_effects(frame, stack)
+        if transition is not None:
+            other = None
+            if transition.other_path:
+                other = self._frame_source.frame(transition.other_path, transition.other_time, "other")
+            h, w = frame.shape[:2]
+            if other is None:
+                other = np.zeros_like(frame)
+            else:
+                other = fit_frame(other, w, h)
+                if not bypass:
+                    other = render_effects(other, list(transition.other_effects))
+            a, b = (frame, other) if transition.driver_is_a else (other, frame)
+            frame = blend(transition.type, a, b, transition.progress, dict(transition.params))
+        if not bypass:
+            frame = render_effects(frame, post)
+        return frame
+
+    def _apply_effects(self, image: QImage, stack: list, post: list | None = None, transition=None) -> QImage:
         # L'aperçu travaille à la taille d'affichage : les effets sont définis
         # relativement à la hauteur de l'image, le rendu reste identique à l'export.
         max_w, max_h = self._preview_size()
@@ -340,7 +384,7 @@ class PlayerWidget(QWidget):
         w, h, bpl = img.width(), img.height(), img.bytesPerLine()
         arr = np.frombuffer(img.constBits().asstring(h * bpl), np.uint8).reshape(h, bpl)[:, : w * 3]
         frame = cv2.cvtColor(arr.reshape(h, w, 3), cv2.COLOR_RGB2BGR)
-        frame = render_effects(frame, stack)
+        frame = self._compose(frame, stack, post, transition)
         rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         return QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
 
@@ -382,8 +426,9 @@ class PlayerWidget(QWidget):
     def _display_image(self, image: QImage | None, smooth: bool = False):
         self._raw_image = image
         self._raw_smooth = smooth
-        if image is not None and self._effects and not self._fx_bypass:
-            image = self._apply_effects(image, self._effects)
+        needs_fx = (self._effects or self._post_effects) and not self._fx_bypass
+        if image is not None and (needs_fx or self._transition is not None):
+            image = self._apply_effects(image, self._effects, self._post_effects, self._transition)
             self._last_fx_render = time.monotonic()
         self.video_surface.set_image(image, smooth)
 
@@ -605,6 +650,7 @@ class PlayerWidget(QWidget):
         self.lbl_time.setText(f"{pos_str} / {dur_str}")
 
     def stop_and_release(self):
+        self._frame_source.release()
         self._tick_timer.stop()
         self.clock.pause()
         self.audio_stream.release()
