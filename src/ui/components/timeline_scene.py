@@ -1,9 +1,11 @@
+import copy
 import uuid
 from PyQt6.QtCore import QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QGraphicsLineItem, QGraphicsScene
 import math
 
+from src.processing.effect_stack import is_adjustment_clip, normalize_clip
 from src.ui.components.clip_item import ClipItem, EffectItem
 
 HEADER_WIDTH = 125
@@ -17,6 +19,7 @@ class TimelineScene(QGraphicsScene):
     playhead_moved = pyqtSignal(float)
     clip_selected = pyqtSignal(object)
     timeline_changed = pyqtSignal()
+    effects_modified = pyqtSignal(object)  # clip dont la pile d'effets a changé
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -71,7 +74,12 @@ class TimelineScene(QGraphicsScene):
     def add_track(self, track_type: str):
         """Ajoute autant de pistes vidéo (en haut) ou audio (en bas) que souhaité."""
         if track_type == "effect":
-            new_track = {"id": str(uuid.uuid4()), "name": "Effets", "type": "effect"}
+            effect_count = sum(1 for t in self.tracks if t["type"] == "effect")
+            new_track = {
+                "id": str(uuid.uuid4()),
+                "name": f"Effets {effect_count + 1}",
+                "type": "effect",
+            }
             self.tracks.insert(0, new_track)
             for item in self.clip_items:
                 item.clip_data["track_index"] += 1
@@ -127,8 +135,6 @@ class TimelineScene(QGraphicsScene):
     def _find_split_target(self, time_sec: float, min_duration: float) -> ClipItem | None:
         def contains_cut(item: ClipItem) -> bool:
             c = item.clip_data
-            if "effect_id" in c:
-                return False
             start = float(c["start_time"])
             end = start + float(c["duration"])
             return (time_sec - start) >= min_duration and (end - time_sec) >= min_duration
@@ -141,7 +147,11 @@ class TimelineScene(QGraphicsScene):
         if selected:
             return selected[0]
 
-        candidates = [item for item in self.clip_items if contains_cut(item)]
+        # Sans sélection, on ne coupe que les médias (pas les calques d'effets)
+        candidates = [
+            item for item in self.clip_items
+            if contains_cut(item) and not is_adjustment_clip(item.clip_data)
+        ]
         if not candidates:
             return None
         candidates.sort(key=lambda item: item.clip_data.get("track_index", 0))
@@ -174,17 +184,18 @@ class TimelineScene(QGraphicsScene):
         target_item.update_geometry(self.pps, self.tracks)
 
         right_in = round(old_in + delta, 3)
-        right_data = {
+        # Copie profonde : chaque moitié a ses propres réglages d'effets.
+        # Les images clés sont en temps média, elles restent donc bien placées.
+        right_data = copy.deepcopy(left_data)
+        right_data.update({
             "id": str(uuid.uuid4()),
-            "name": left_data["name"],
-            "file_path": left_data["file_path"],
-            "track_index": left_data["track_index"],
             "start_time": cut_time,
             "duration": right_duration,
             "in_point": right_in,
             "out_point": max(right_in + right_duration, old_out),
-            "effects": list(left_data.get("effects", [])),
-        }
+        })
+        for inst in right_data.get("effects") or []:
+            inst["uid"] = uuid.uuid4().hex
         self.add_clip(right_data)
 
         self.clearSelection()
@@ -206,17 +217,21 @@ class TimelineScene(QGraphicsScene):
         for idx, track in enumerate(self.tracks):
             y = RULER_HEIGHT + idx * TRACK_HEIGHT
             is_audio = track.get("type") == "audio"
-            row_color = (
-                QColor("#142230")
-                if is_audio
-                else (QColor("#201036") if idx % 2 == 0 else QColor("#1A0C2E"))
-            )
+            is_effect = track.get("type") == "effect"
+            if is_audio:
+                row_color = QColor("#142230")
+            elif is_effect:
+                row_color = QColor("#2A1A12")
+            else:
+                row_color = QColor("#201036") if idx % 2 == 0 else QColor("#1A0C2E")
             painter.fillRect(
                 QRectF(HEADER_WIDTH, y, total_width - HEADER_WIDTH, TRACK_HEIGHT),
                 row_color,
             )
 
-            header_color = QColor("#1B3649") if is_audio else QColor("#2D1B4E")
+            header_color = (
+                QColor("#1B3649") if is_audio else QColor("#3D2416") if is_effect else QColor("#2D1B4E")
+            )
             painter.fillRect(QRectF(0, y, HEADER_WIDTH, TRACK_HEIGHT), header_color)
             painter.setPen(QPen(QColor("#3A1F5D"), 1))
             painter.drawRect(QRectF(0, y, HEADER_WIDTH, TRACK_HEIGHT))
@@ -227,8 +242,10 @@ class TimelineScene(QGraphicsScene):
                 int(y + TRACK_HEIGHT),
             )
 
-            badge = "🔊" if is_audio else "🎬"
-            painter.setPen(QColor("#E0B0FF") if not is_audio else QColor("#7FDBFF"))
+            badge = "🔊" if is_audio else "✨" if is_effect else "🎬"
+            painter.setPen(
+                QColor("#7FDBFF") if is_audio else QColor("#F5B041") if is_effect else QColor("#E0B0FF")
+            )
             painter.setFont(QFont("Sans", 9, QFont.Weight.Bold))
             painter.drawText(
                 QRectF(8, y, HEADER_WIDTH - 12, TRACK_HEIGHT),
@@ -296,7 +313,8 @@ class TimelineScene(QGraphicsScene):
         super().mouseReleaseEvent(event)
 
     def add_clip(self, clip_data: dict):
-        cls = EffectItem if clip_data.get("effect_id") else ClipItem
+        normalize_clip(clip_data)
+        cls = EffectItem if is_adjustment_clip(clip_data) else ClipItem
         item = cls(
             clip_data,
             self.pps,
@@ -379,3 +397,18 @@ class TimelineScene(QGraphicsScene):
                 return i
         self.add_track("effect")
         return 0
+    def item_for_clip(self, clip_data: dict) -> ClipItem | None:
+        return next((i for i in self.clip_items if i.clip_data is clip_data), None)
+
+    def select_clip(self, clip_data: dict):
+        item = self.item_for_clip(clip_data)
+        if item is not None and not item.isSelected():
+            self.clearSelection()
+            item.setSelected(True)
+
+    def notify_effects_modified(self, clip_data: dict):
+        """À appeler après toute modification de la pile d'effets d'un clip."""
+        item = self.item_for_clip(clip_data)
+        if item is not None:
+            item.update()
+        self.effects_modified.emit(clip_data)

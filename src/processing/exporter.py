@@ -5,6 +5,14 @@ import cv2
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from src.processing.effect_stack import (
+    adjustment_stack,
+    is_adjustment_clip,
+    normalize_clip,
+    render as render_effects,
+    resolve_clip,
+)
+
 SAMPLE_RATE = 44100
 CHANNELS = 2
 AUDIO_CHUNK = 1024
@@ -65,7 +73,7 @@ class ExportWorker(QThread):
     def __init__(self, tracks, clips, total_duration, output_path, fps=30, parent=None):
         super().__init__(parent)
         self.tracks = tracks
-        self.clips = clips
+        self.clips = [normalize_clip(dict(c)) for c in clips]
         self.total_duration = float(total_duration)
         self.output_path = str(output_path)
         self.fps = fps
@@ -76,6 +84,8 @@ class ExportWorker(QThread):
 
     # ------------------------------------------------------------ helpers
     def _is_video_clip(self, clip: dict) -> bool:
+        if is_adjustment_clip(clip) or not clip.get("file_path"):
+            return False
         idx = int(clip.get("track_index", 0))
         if 0 <= idx < len(self.tracks):
             return self.tracks[idx].get("type", "video") == "video"
@@ -131,6 +141,8 @@ class ExportWorker(QThread):
         for clip in self.clips:
             if self._cancel:
                 break
+            if is_adjustment_clip(clip) or not clip.get("file_path"):
+                continue
             pcm = self._decode_clip_audio(clip)
             if pcm is None:
                 continue
@@ -218,7 +230,14 @@ class ExportWorker(QThread):
                     media_t = float(clip.get("in_point", 0.0)) + (t - float(clip["start_time"]))
                     f = reader.frame_at(media_t)
                     if f is not None:
+                        # Effets du clip à sa résolution d'origine, puis mise au format de sortie
+                        f = render_effects(f, resolve_clip(clip, t))
                         img = _fit_frame(f, width, height)
+
+                # Calques d'effets : ils agissent sur l'image composée (bandes noires comprises)
+                layers = adjustment_stack(self.clips, t)
+                if layers:
+                    img = render_effects(img, layers)
 
                 vf = av.VideoFrame.from_ndarray(
                     cv2.cvtColor(img, cv2.COLOR_BGR2RGB), format="rgb24"

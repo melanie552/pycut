@@ -7,7 +7,10 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayou
 from src.playback.image_decoder import DEFAULT_IMAGE_DURATION_S, is_image
 from src.ui.components.timeline_scene import TimelineScene
 from src.ui.components.timeline_view import TimelineView
-from src.processing.effects_catalog import AVAILABLE_EFFECTS
+from src.processing import effect_stack as fx
+from src.processing.effects_catalog import get_effect_info
+
+ADJUSTMENT_DEFAULT_DURATION_S = 5.0
 
 def get_media_duration(file_path: str) -> float:
     """Récupère la durée d'un média en secondes via OpenCV (durée par défaut pour une image)."""
@@ -30,6 +33,7 @@ class TimelineWidget(QFrame):
     playhead_changed = pyqtSignal(float)
     clip_selected = pyqtSignal(object)
     media_imported_by_drop = pyqtSignal(str)
+    effects_modified = pyqtSignal(object)  # clip dont la pile d'effets a changé
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -69,6 +73,15 @@ class TimelineWidget(QFrame):
         btn_add_audio.setStyleSheet(btn_style)
         btn_add_audio.clicked.connect(lambda: self.scene.add_track("audio"))
 
+        btn_add_fx = QPushButton("+ Piste Effets")
+        btn_add_fx.setStyleSheet(btn_style)
+        btn_add_fx.setToolTip(
+            "Ajouter un calque d'effets à la tête de lecture : ses effets s'appliquent à tout ce qui est en dessous"
+        )
+        btn_add_fx.clicked.connect(
+            lambda: self.add_adjustment_layer(self.scene.playhead_time, [])
+        )
+
         btn_zoom_out = QPushButton("−")
         btn_zoom_out.setStyleSheet(btn_style)
         btn_zoom_out.setToolTip("Dézoomer")
@@ -99,6 +112,7 @@ class TimelineWidget(QFrame):
         toolbar.addWidget(self.lbl_timecode)
         toolbar.addWidget(btn_add_video)
         toolbar.addWidget(btn_add_audio)
+        toolbar.addWidget(btn_add_fx)
         toolbar.addWidget(btn_remove_track)
         toolbar.addStretch()
         toolbar.addWidget(btn_zoom_out)
@@ -115,11 +129,19 @@ class TimelineWidget(QFrame):
         self.view.effect_dropped.connect(self._on_effect_dropped)
         self.scene.playhead_moved.connect(self._on_playhead_moved)
         self.scene.clip_selected.connect(self.clip_selected.emit)
+        self.scene.effects_modified.connect(self.effects_modified.emit)
 
     def split_at_playhead(self) -> bool:
         return self.scene.split_at(self.scene.playhead_time)
 
     def _on_media_dropped(self, file_path: str, track_index: int, start_time: float):
+        tracks = self.scene.tracks
+        if 0 <= track_index < len(tracks) and tracks[track_index].get("type") == "effect":
+            # Pas de média sur une piste d'effets : on prend la piste média la plus proche
+            media_tracks = [i for i, t in enumerate(tracks) if t.get("type") != "effect"]
+            if not media_tracks:
+                return
+            track_index = min(media_tracks, key=lambda i: abs(i - track_index))
         duration = get_media_duration(file_path)
         clip_data = {
             "id": str(uuid.uuid4()),
@@ -150,7 +172,7 @@ class TimelineWidget(QFrame):
         return self.scene.playhead_time
 
     def _media_clips(self) -> list[dict]:
-        return [i.clip_data for i in self.scene.clip_items if "effect_id" not in i.clip_data]
+        return [i.clip_data for i in self.scene.clip_items if not fx.is_adjustment_clip(i.clip_data)]
 
     def get_clip_at(self, time_sec: float) -> dict | None:
         candidates = [
@@ -165,8 +187,7 @@ class TimelineWidget(QFrame):
     def get_media_clip_at(self, time_sec: float) -> dict | None:
         """Clip vidéo/audio (hors images) prioritaire à `time_sec` : il pilote horloge et son."""
         candidates = []
-        for item in self.scene.clip_items:
-            c = item.clip_data
+        for c in self._media_clips():
             if is_image(c["file_path"]):
                 continue
             if c["start_time"] <= time_sec < (c["start_time"] + c["duration"]):
@@ -230,28 +251,51 @@ class TimelineWidget(QFrame):
 
         self.scene.remove_track(target_idx)
 
-    def _on_effect_dropped(self, effect_id: str, start_time: float):
-        info = next((e for e in AVAILABLE_EFFECTS if e.id == effect_id), None)
-        if info is None:
+    def _on_effect_dropped(self, kind: str, value: str, start_time: float, target: dict | None):
+        effects = (
+            [fx.new_instance(value)] if kind == "effect" and get_effect_info(value)
+            else fx.preset_effects(value) if kind == "preset"
+            else []
+        )
+        if not effects:
             return
-        duration = 5.0
-        self.scene.add_clip({
+        if target is not None:
+            self.apply_effects_to_clip(target, effects)
+        else:
+            name = get_effect_info(value).name if kind == "effect" else value
+            self.add_adjustment_layer(start_time, effects, name)
+
+    def apply_effects_to_clip(self, clip: dict, effects: list[dict]):
+        clip.setdefault("effects", []).extend(effects)
+        self.scene.select_clip(clip)
+        self.scene.notify_effects_modified(clip)
+
+    def add_adjustment_layer(self, start_time: float, effects: list[dict], name: str = "Calque d'effets") -> dict:
+        """Crée un calque d'effets sur la piste d'effets (créée au besoin) et le sélectionne."""
+        duration = ADJUSTMENT_DEFAULT_DURATION_S
+        clip = {
             "id": str(uuid.uuid4()),
-            "name": info.name,
-            "effect_id": effect_id,
+            "kind": "adjustment",
+            "name": name,
             "track_index": self.scene.ensure_effect_track(),
-            "start_time": start_time,
+            "start_time": round(max(0.0, start_time), 3),
             "duration": duration,
             "in_point": 0.0,
             "out_point": duration,
-        })
+            "effects": effects,
+        }
+        self.scene.add_clip(clip)
+        self.scene.select_clip(clip)
         self.scene.notify_timeline_changed()
+        self.scene.notify_effects_modified(clip)
+        return clip
 
-    def get_effects_at(self, time_sec: float) -> list[str]:
-        return [
-            item.clip_data["effect_id"]
-            for item in self.scene.clip_items
-            if "effect_id" in item.clip_data
-            and item.clip_data["start_time"] <= time_sec
-            < item.clip_data["start_time"] + item.clip_data["duration"]
-        ]
+    def get_selected_clip(self) -> dict | None:
+        for item in self.scene.selectedItems():
+            if hasattr(item, "clip_data"):
+                return item.clip_data
+        return None
+
+    def get_adjustment_stack(self, time_sec: float) -> list:
+        """Effets des calques actifs à `time_sec`, prêts à être rendus."""
+        return fx.adjustment_stack([i.clip_data for i in self.scene.clip_items], time_sec)

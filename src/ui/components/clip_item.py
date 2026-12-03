@@ -1,8 +1,10 @@
-from PyQt6.QtCore import QRectF, Qt
-from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import QGraphicsItem, QGraphicsRectItem
 
 from src.playback.image_decoder import is_image
+from src.processing.effect_stack import is_adjustment_clip, stack_keyframe_times
+from src.processing.effects_catalog import get_effect_info
 
 EDGE_GRAB_PX = 8  # largeur de la zone de saisie sur les bords d'une image
 MIN_IMAGE_DURATION_S = 0.2
@@ -29,8 +31,8 @@ class ClipItem(QGraphicsRectItem):
         self.ruler_height = ruler_height
         self.track_height = track_height
 
-        # Étirement : uniquement pour les images (une vidéo est limitée par sa durée source)
-        self._resizable = is_image(clip_data.get("file_path", ""))
+        # Étirement : images et calques d'effets (une vidéo est limitée par sa durée source)
+        self._resizable = is_adjustment_clip(clip_data) or is_image(clip_data.get("file_path", ""))
         self._resize_edge: str | None = None
         self._resize_origin_x = 0.0
         self._orig_start = 0.0
@@ -155,6 +157,7 @@ class ClipItem(QGraphicsRectItem):
         if not self.tracks:
             return
 
+        old_track = int(self.clip_data.get("track_index", 0))
         current_x = self.rect().x() + self.pos().x()
         current_y = self.rect().y() + self.pos().y()
 
@@ -163,6 +166,9 @@ class ClipItem(QGraphicsRectItem):
             (current_y - self.ruler_height + self.track_height / 2) // self.track_height
         )
         new_track = max(0, min(len(self.tracks) - 1, raw_track))
+        if not self._track_accepts(new_track):
+            # Un calque d'effets reste sur une piste d'effets, un média sur une piste média
+            new_track = old_track
 
         self.clip_data["start_time"] = round(new_start, 3)
         self.clip_data["track_index"] = new_track
@@ -170,6 +176,67 @@ class ClipItem(QGraphicsRectItem):
 
         if self.scene() and hasattr(self.scene(), "notify_timeline_changed"):
             self.scene().notify_timeline_changed()
+
+    def _track_accepts(self, track_index: int) -> bool:
+        if not (0 <= track_index < len(self.tracks)):
+            return False
+        is_effect_track = self.tracks[track_index].get("type") == "effect"
+        return is_effect_track == is_adjustment_clip(self.clip_data)
+
+    def set_drop_highlight(self, active: bool):
+        if getattr(self, "_drop_highlight", False) != active:
+            self._drop_highlight = active
+            self.update()
+
+    def _paint_drop_highlight(self, painter: QPainter, rect: QRectF):
+        if getattr(self, "_drop_highlight", False):
+            painter.setBrush(QColor(255, 255, 255, 40))
+            painter.setPen(QPen(QColor("white"), 2, Qt.PenStyle.DashLine))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 5, 5)
+
+    def _effects_summary(self) -> str:
+        effects = self.clip_data.get("effects") or []
+        names = []
+        for inst in effects:
+            info = get_effect_info(inst.get("effect_id", "")) if isinstance(inst, dict) else None
+            if info is not None and inst.get("enabled", True):
+                names.append(info.name)
+        if not names:
+            return "fx (contournés)" if effects else ""
+        text = ", ".join(names[:2])
+        if len(names) > 2:
+            text += f" +{len(names) - 2}"
+        return "fx " + text
+
+    def _paint_effects_info(self, painter: QPainter, rect: QRectF, selected: bool):
+        """Badge des effets (bas gauche) et losanges des images clés."""
+        effects = [e for e in (self.clip_data.get("effects") or []) if isinstance(e, dict)]
+        summary = self._effects_summary()
+        if summary:
+            painter.setPen(QColor("#F7DC6F"))
+            painter.setFont(QFont("Sans", 7, QFont.Weight.Bold))
+            painter.drawText(
+                rect.adjusted(12, 2, -12, -2),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom | Qt.TextFlag.TextSingleLine,
+                summary,
+            )
+
+        times = stack_keyframe_times(effects)
+        if not times:
+            return
+        in_point = float(self.clip_data.get("in_point", 0.0))
+        duration = float(self.clip_data.get("duration", 0.0))
+        y = rect.top() + 5
+        painter.setPen(QPen(QColor("#1A0C2E"), 1))
+        painter.setBrush(QColor("#F1C40F") if selected else QColor(241, 196, 15, 150))
+        for t in times:
+            local = t - in_point
+            if local < -1e-6 or local > duration + 1e-6:
+                continue
+            x = rect.left() + local * self.pps
+            painter.drawPolygon(QPolygonF([
+                QPointF(x, y - 4), QPointF(x + 4, y), QPointF(x, y + 4), QPointF(x - 4, y),
+            ]))
 
     def paint(self, painter: QPainter, option, widget=None):
         rect = self.rect()
@@ -206,42 +273,44 @@ class ClipItem(QGraphicsRectItem):
         painter.setPen(QColor("white"))
         painter.setFont(QFont("Sans", 9, QFont.Weight.Bold))
         label = f"{self.clip_data['name']} ({self.clip_data['duration']:.1f}s)"
-        text_rect = rect.adjusted(text_margin, 4, -text_margin, -4)
+        text_rect = rect.adjusted(text_margin, 2, -text_margin, -12)
         painter.drawText(
             text_rect,
             Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
             label,
         )
+        self._paint_effects_info(painter, rect, is_selected)
+        self._paint_drop_highlight(painter, rect)
 
-        effects = self.clip_data.get("effects") or []
-        if effects:
-            painter.setPen(QColor("#F1C40F"))
-            painter.drawText(
-                rect.adjusted(6, 4, -6, -4),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
-                "fx ×" + str(len(effects)),
-            )
 
 class EffectItem(ClipItem):
-    """Effet posé sur la timeline (orange)."""
+    """Calque d'effets posé sur une piste d'effets (orange) : agit sur tout ce qui est dessous."""
 
     def paint(self, painter: QPainter, option, widget=None):
         rect = self.rect()
         selected = self.isSelected()
-        color = QColor("#D35400")
+        color = QColor("#B9550F")
         if selected:
-            color = color.lighter(130)
+            color = color.lighter(125)
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setBrush(QBrush(color))
         painter.setPen(QPen(QColor("#F1C40F") if selected else QColor("#F5B041"), 2 if selected else 1))
         painter.drawRoundedRect(rect, 5, 5)
 
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 170 if selected else 80))
+        grip_y = rect.center().y() - 8
+        painter.drawRoundedRect(QRectF(rect.left() + 3, grip_y, 3, 16), 1.5, 1.5)
+        painter.drawRoundedRect(QRectF(rect.right() - 6, grip_y, 3, 16), 1.5, 1.5)
+
         painter.setPen(QColor("white"))
         painter.setFont(QFont("Sans", 9, QFont.Weight.Bold))
-        label = f"{self.clip_data['name']} ({self.clip_data['duration']:.1f}s)"
+        label = f"✨ {self.clip_data['name']} ({self.clip_data['duration']:.1f}s)"
         painter.drawText(
-            rect.adjusted(6, 4, -6, -4),
+            rect.adjusted(12, 2, -12, -12),
             Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
             label,
         )
+        self._paint_effects_info(painter, rect, selected)
+        self._paint_drop_highlight(painter, rect)

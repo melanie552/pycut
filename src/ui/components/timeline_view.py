@@ -1,8 +1,10 @@
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QGraphicsView
+from PyQt6.QtWidgets import QGraphicsView, QMenu
 
 from src.playback.image_decoder import is_image
-
+from src.processing.effect_stack import EFFECTS_CLIPBOARD, is_adjustment_clip
+from src.ui.components.clip_item import ClipItem
+from src.ui.components.effects_panel import EFFECT_MIME, PRESET_MIME
 from src.ui.components.timeline_scene import (
     HEADER_WIDTH,
     RULER_HEIGHT,
@@ -12,10 +14,11 @@ from src.ui.components.timeline_scene import (
 
 
 class TimelineView(QGraphicsView):
-    """Vue graphique acceptant le drop de médias, la coupe (C) et la suppression au clavier."""
+    """Vue graphique : drop de médias et d'effets, menu contextuel des clips, raccourcis clavier."""
 
     media_dropped = pyqtSignal(str, int, float)
-    effect_dropped = pyqtSignal(str, float)
+    # (type "effect" | "preset", identifiant, temps, clip ciblé ou None)
+    effect_dropped = pyqtSignal(str, str, float, object)
 
     def __init__(self, scene: TimelineScene, parent=None):
         super().__init__(scene, parent)
@@ -26,15 +29,33 @@ class TimelineView(QGraphicsView):
         self.setStyleSheet(
             "border: 1px solid #3A1F5D; border-radius: 6px; background-color: #1A0C2E;"
         )
-
-        _EFFECT_MIME = "application/x-pycut-effect"
+        self._highlighted: ClipItem | None = None
 
     def _accepts(self, mime) -> bool:
         return (
-            mime.hasFormat("application/x-pycut-effect")
+            mime.hasFormat(EFFECT_MIME)
+            or mime.hasFormat(PRESET_MIME)
             or mime.hasFormat("application/x-pycut-media")
             or mime.hasUrls()
         )
+
+    def _is_effect_mime(self, mime) -> bool:
+        return mime.hasFormat(EFFECT_MIME) or mime.hasFormat(PRESET_MIME)
+
+    def _clip_item_at(self, view_pos) -> ClipItem | None:
+        for item in self.items(view_pos):
+            if isinstance(item, ClipItem):
+                return item
+        return None
+
+    def _set_highlight(self, item: ClipItem | None):
+        if self._highlighted is item:
+            return
+        if self._highlighted is not None:
+            self._highlighted.set_drop_highlight(False)
+        self._highlighted = item
+        if item is not None:
+            item.set_drop_highlight(True)
 
     def dragEnterEvent(self, event):
         if self._accepts(event.mimeData()):
@@ -43,25 +64,37 @@ class TimelineView(QGraphicsView):
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if self._accepts(event.mimeData()):
-            event.acceptProposedAction()
-        else:
+        mime = event.mimeData()
+        if not self._accepts(mime):
             event.ignore()
+            return
+        if self._is_effect_mime(mime):
+            self._set_highlight(self._clip_item_at(event.position().toPoint()))
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._set_highlight(None)
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
         mime = event.mimeData()
+        self._set_highlight(None)
+        scene: TimelineScene = self.scene()
+        scene_pos = self.mapToScene(event.position().toPoint())
+        start_time = max(0.0, round((scene_pos.x() - HEADER_WIDTH) / scene.pps, 3))
 
-        # Effet glissé depuis le panneau de droite
-        if mime.hasFormat("application/x-pycut-effect"):
-            effect_id = bytes(mime.data("application/x-pycut-effect")).decode("utf-8")
-            scene_pos = self.mapToScene(event.position().toPoint())
-            scene: TimelineScene = self.scene()
-            start_time = max(0.0, round((scene_pos.x() - HEADER_WIDTH) / scene.pps, 3))
+        # Effet ou préréglage glissé depuis la bibliothèque : sur un clip, il
+        # s'ajoute à sa pile ; ailleurs, il crée un calque d'effets.
+        if self._is_effect_mime(mime):
+            kind = "effect" if mime.hasFormat(EFFECT_MIME) else "preset"
+            fmt = EFFECT_MIME if kind == "effect" else PRESET_MIME
+            value = bytes(mime.data(fmt)).decode("utf-8")
+            target = self._clip_item_at(event.position().toPoint())
             event.acceptProposedAction()
-            self.effect_dropped.emit(effect_id, start_time)
+            self.effect_dropped.emit(kind, value, start_time, target.clip_data if target else None)
             return
 
-        # Média (vidéo / audio)
+        # Média (vidéo / audio / image)
         file_path = None
         if mime.hasFormat("application/x-pycut-media"):
             file_path = bytes(mime.data("application/x-pycut-media")).decode("utf-8")
@@ -76,21 +109,92 @@ class TimelineView(QGraphicsView):
             event.ignore()
             return
 
-        scene_pos = self.mapToScene(event.position().toPoint())
-        scene: TimelineScene = self.scene()
-
-        start_time = max(0.0, round((scene_pos.x() - HEADER_WIDTH) / scene.pps, 3))
         raw_track = int((scene_pos.y() - RULER_HEIGHT) // TRACK_HEIGHT)
         track_index = max(0, min(len(scene.tracks) - 1, raw_track))
 
         event.acceptProposedAction()
         self.media_dropped.emit(file_path, track_index, start_time)
 
+    def _selected_clip(self) -> dict | None:
+        for item in self.scene().selectedItems():
+            if isinstance(item, ClipItem):
+                return item.clip_data
+        return None
+
+    def copy_effects(self, clip: dict | None = None) -> bool:
+        clip = clip or self._selected_clip()
+        if clip and clip.get("effects"):
+            EFFECTS_CLIPBOARD.copy(clip["effects"])
+            return True
+        return False
+
+    def paste_effects(self, clip: dict | None = None) -> bool:
+        clip = clip or self._selected_clip()
+        if clip is None or not EFFECTS_CLIPBOARD.has_content():
+            return False
+        clip.setdefault("effects", []).extend(EFFECTS_CLIPBOARD.paste())
+        self.scene().notify_effects_modified(clip)
+        return True
+
+    def _set_all_enabled(self, clip: dict, enabled: bool):
+        for inst in clip.get("effects") or []:
+            inst["enabled"] = enabled
+        self.scene().notify_effects_modified(clip)
+
+    def _clear_effects(self, clip: dict):
+        clip["effects"] = []
+        self.scene().notify_effects_modified(clip)
+
+    def contextMenuEvent(self, event):
+        item = self._clip_item_at(event.pos())
+        if item is None:
+            super().contextMenuEvent(event)
+            return
+        scene: TimelineScene = self.scene()
+        if not item.isSelected():
+            scene.clearSelection()
+            item.setSelected(True)
+        clip = item.clip_data
+        effects = clip.get("effects") or []
+
+        menu = QMenu(self)
+        start = float(clip["start_time"])
+        can_cut = start < scene.playhead_time < start + float(clip["duration"])
+        act_cut = menu.addAction("✂  Couper à la tête de lecture\tC", lambda: scene.split_at())
+        act_cut.setEnabled(can_cut)
+        menu.addSeparator()
+
+        fx_menu = menu.addMenu("✨  Effets")
+        a = fx_menu.addAction("Copier les effets\tCtrl+Maj+C", lambda: self.copy_effects(clip))
+        a.setEnabled(bool(effects))
+        a = fx_menu.addAction("Coller les effets\tCtrl+Maj+V", lambda: self.paste_effects(clip))
+        a.setEnabled(EFFECTS_CLIPBOARD.has_content())
+        fx_menu.addSeparator()
+        all_on = all(e.get("enabled", True) for e in effects)
+        a = fx_menu.addAction(
+            "Contourner tous les effets" if all_on else "Réactiver tous les effets",
+            lambda: self._set_all_enabled(clip, not all_on),
+        )
+        a.setEnabled(bool(effects))
+        a = fx_menu.addAction("Supprimer tous les effets", lambda: self._clear_effects(clip))
+        a.setEnabled(bool(effects))
+
+        menu.addSeparator()
+        label = "Supprimer le calque" if is_adjustment_clip(clip) else "Supprimer le clip"
+        menu.addAction(f"🗑  {label}\tSuppr", scene.remove_selected_clip)
+        menu.exec(event.globalPos())
+
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+        mods = event.modifiers()
+        ctrl_shift = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        if (mods & ctrl_shift) == ctrl_shift and event.key() == Qt.Key.Key_C:
+            self.copy_effects()
+        elif (mods & ctrl_shift) == ctrl_shift and event.key() == Qt.Key.Key_V:
+            self.paste_effects()
+        elif event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.scene().remove_selected_clip()
         elif event.key() == Qt.Key.Key_C and not (
-            event.modifiers()
+            mods
             & (
                 Qt.KeyboardModifier.ControlModifier
                 | Qt.KeyboardModifier.AltModifier

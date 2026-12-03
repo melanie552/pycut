@@ -11,10 +11,12 @@ from PyQt6.QtWidgets import (
     QWidget,
     QComboBox
 )
-import cv2, numpy as np
-from PyQt6.QtGui import QImage
+import time
 
-from src.processing.effects_catalog import apply_effect
+import cv2
+import numpy as np
+
+from src.processing.effect_stack import render as render_effects
 from src.playback.audio_mixer_stream import AudioMixerStream
 from src.playback.image_decoder import ImageDecoder, is_image, load_qimage
 from src.playback.master_clock import MasterClock
@@ -117,8 +119,17 @@ class PlayerWidget(QWidget):
         self._tick_timer.setInterval(8)  # sondage léger : n'affiche que les nouvelles frames
         self._tick_timer.timeout.connect(self._on_tick)
         
-        self._effects: list[str] = []
-        
+        self._effects: list = []  # pile résolue appliquée à l'image principale
+        self._overlay_effects: list = []  # pile résolue appliquée au calque image
+        self._fx_bypass = False
+        self._raw_image: QImage | None = None  # dernière image décodée, avant effets
+        self._raw_smooth = False
+        self._overlay_raw: QImage | None = None
+        self._fx_dirty = False
+        self._last_fx_render = 0.0
+        self._overlay_dirty = False
+        self._last_overlay_render = 0.0
+
         self._init_ui()
         self._connect_signals()
 
@@ -200,6 +211,19 @@ class PlayerWidget(QWidget):
         controls_layout.addWidget(self.lbl_time)
         controls_layout.addStretch()
 
+        self.btn_fx = QPushButton("fx")
+        self.btn_fx.setCheckable(True)
+        self.btn_fx.setChecked(True)
+        self.btn_fx.setFixedSize(36, 30)
+        self.btn_fx.setToolTip("Afficher / contourner les effets dans l'aperçu")
+        self.btn_fx.setStyleSheet(
+            "QPushButton { background-color: #3A1F5D; color: #7E6A99; border-radius: 4px;"
+            " font-weight: bold; font-style: italic; }"
+            " QPushButton:checked { background-color: #9B59B6; color: white; }"
+        )
+        self.btn_fx.toggled.connect(self.set_effects_bypassed_from_button)
+        controls_layout.addWidget(self.btn_fx)
+
         layout.addLayout(controls_layout)
 
     def _apply_icon(self, btn: QPushButton, icon_name: str):
@@ -262,22 +286,74 @@ class PlayerWidget(QWidget):
         if self.is_playing() and not self._in_black_screen:
             self.audio_stream.play()
 
-    def set_effects(self, effects: list[str]):
-        if effects == self._effects:
+    def set_effects(self, effects: list, overlay_effects: list | None = None):
+        """Piles résolues (voir effect_stack.resolve) pour l'image principale et le calque image."""
+        effects = list(effects or [])
+        overlay_effects = list(overlay_effects or [])
+        base_changed = effects != self._effects
+        overlay_changed = overlay_effects != self._overlay_effects
+        if not base_changed and not overlay_changed:
             return
-        self._effects = list(effects)
-        if not self.clock.is_running:
-            self._on_still_frame()
+        self._effects = effects
+        self._overlay_effects = overlay_effects
+        if overlay_changed:
+            if self.clock.is_running and time.monotonic() - self._last_overlay_render < 1 / 30:
+                self._overlay_dirty = True
+            else:
+                self._refresh_overlay()
+        if base_changed:
+            if self.clock.is_running:
+                self._fx_dirty = True  # réappliqué au prochain tick (limité à ~30 i/s)
+            else:
+                self._refresh_display()
 
-    def _apply_effects(self, image: QImage) -> QImage:
+    def set_effects_bypassed_from_button(self, checked: bool):
+        self._fx_bypass = not checked
+        self._refresh_overlay()
+        self._refresh_display()
+
+    def _refresh_display(self):
+        """Réapplique les effets sur la dernière image décodée (réglage modifié en pause)."""
+        self._fx_dirty = False
+        if self._in_black_screen or self._raw_image is None:
+            return
+        self._display_image(self._raw_image, self._raw_smooth)
+
+    def _preview_size(self) -> tuple[int, int]:
+        ratio = self.video_surface.devicePixelRatioF() or 1.0
+        return (
+            max(64, int(self.video_surface.width() * ratio)),
+            max(64, int(self.video_surface.height() * ratio)),
+        )
+
+    def _apply_effects(self, image: QImage, stack: list) -> QImage:
+        # L'aperçu travaille à la taille d'affichage : les effets sont définis
+        # relativement à la hauteur de l'image, le rendu reste identique à l'export.
+        max_w, max_h = self._preview_size()
+        if image.width() > max_w or image.height() > max_h:
+            image = image.scaled(
+                max_w, max_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
         img = image.convertToFormat(QImage.Format.Format_RGB888)
         w, h, bpl = img.width(), img.height(), img.bytesPerLine()
         arr = np.frombuffer(img.constBits().asstring(h * bpl), np.uint8).reshape(h, bpl)[:, : w * 3]
         frame = cv2.cvtColor(arr.reshape(h, w, 3), cv2.COLOR_RGB2BGR)
-        for fx in self._effects:
-            frame = apply_effect(fx, frame)
+        frame = render_effects(frame, stack)
         rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         return QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+
+    def _refresh_overlay(self):
+        self._overlay_dirty = False
+        self._last_overlay_render = time.monotonic()
+        if self._overlay_raw is None:
+            self.video_surface.set_overlay(None)
+            return
+        image = self._overlay_raw
+        if self._overlay_effects and not self._fx_bypass:
+            image = self._apply_effects(image, self._overlay_effects)
+        self.video_surface.set_overlay(image)
 
     def set_overlay_image(self, path: str | None):
         """Affiche une image par-dessus la vidéo SANS toucher à la lecture (horloge, audio, décodeur).
@@ -288,6 +364,7 @@ class PlayerWidget(QWidget):
             return
         if path is None:
             self._overlay_path = None
+            self._overlay_raw = None
             self.video_surface.set_overlay(None)
             return
         try:
@@ -295,14 +372,19 @@ class PlayerWidget(QWidget):
         except Exception as exc:
             print(f"[PlayerWidget] Calque image illisible {path} : {exc}")
             self._overlay_path = None
+            self._overlay_raw = None
             self.video_surface.set_overlay(None)
             return
         self._overlay_path = path
-        self.video_surface.set_overlay(image)
+        self._overlay_raw = image
+        self._refresh_overlay()
 
     def _display_image(self, image: QImage | None, smooth: bool = False):
-        if image is not None and self._effects:
-            image = self._apply_effects(image)
+        self._raw_image = image
+        self._raw_smooth = smooth
+        if image is not None and self._effects and not self._fx_bypass:
+            image = self._apply_effects(image, self._effects)
+            self._last_fx_render = time.monotonic()
         self.video_surface.set_image(image, smooth)
 
     def _on_still_frame(self):
@@ -496,7 +578,13 @@ class PlayerWidget(QWidget):
             self.decoder.set_clock_hint(now_t)
             img = self.decoder.get_frame(now_t)
             if img is not None:
+                self._fx_dirty = False
                 self._display_image(img, smooth=False)
+            elif self._fx_dirty and time.monotonic() - self._last_fx_render >= 1 / 30:
+                # Image fixe (ou vidéo en attente) dont les effets animés ont changé
+                self._refresh_display()
+            if self._overlay_dirty and time.monotonic() - self._last_overlay_render >= 1 / 30:
+                self._refresh_overlay()
 
         if not self._scrubbing_slider and abs(pos_ms - self._last_slider_ms) >= 40:
             self._last_slider_ms = pos_ms

@@ -10,11 +10,11 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressDialog,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
-...
-from src.processing.exporter import ExportWorker
+
 from src.data import create_project, get_project_by_path, update_project
 from src.data.project_file import (
     default_project_data,
@@ -29,7 +29,20 @@ from src.ui.components.media_panel import MediaPanelWidget
 from src.ui.components.player_widget import PlayerWidget
 from src.ui.components.timeline_widget import TimelineWidget
 from src.ui.components.effects_panel import EffectsPanelWidget
+from src.ui.components.effect_controls_panel import EffectControlsPanel
+from src.processing.effect_stack import is_adjustment_clip, new_instance, preset_effects, resolve_clip
+from src.processing.effects_catalog import get_effect_info
 from src.processing.exporter import ExportWorker
+
+_TABS_STYLE = """
+    QTabWidget::pane { border: none; }
+    QTabBar::tab {
+        background-color: #25133E; color: #B892D6; padding: 6px 14px;
+        border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px;
+        font-weight: bold;
+    }
+    QTabBar::tab:selected { background-color: #2D1B4E; color: #E0B0FF; }
+"""
 
 class EditorView(QWidget):
     """Vue principale d'édition regroupant ressources, lecteur et timeline."""
@@ -100,17 +113,30 @@ class EditorView(QWidget):
 
         center_layout = QHBoxLayout()
 
+        # Colonne de gauche : ressources et bibliothèque d'effets en onglets
         self.media_panel = MediaPanelWidget()
-        center_layout.addWidget(self.media_panel, stretch=1)
+        self.effects_panel = EffectsPanelWidget()
+        self.left_tabs = QTabWidget()
+        self.left_tabs.setStyleSheet(_TABS_STYLE)
+        self.left_tabs.addTab(self.media_panel, "🎞 Médias")
+        self.left_tabs.addTab(self.effects_panel, "✨ Effets")
+        center_layout.addWidget(self.left_tabs, stretch=1)
 
         self.player_widget = PlayerWidget()
         center_layout.addWidget(self.player_widget, stretch=3)
 
         self.media_panel.media_selected.connect(self._preview_media_file)
 
-        self.effects_panel = EffectsPanelWidget()
+        # Colonne de droite : options d'effet du clip sélectionné
+        self.effect_controls = EffectControlsPanel()
+        self.effect_controls.setMinimumWidth(360)
+        center_layout.addWidget(self.effect_controls, stretch=1)
+
         self.effects_panel.effect_selected.connect(self._on_effect_selected)
-        center_layout.addWidget(self.effects_panel, stretch=1)
+        self.effects_panel.preset_selected.connect(self._on_preset_selected)
+        self.effect_controls.effects_changed.connect(self._on_effects_edited)
+        self.effect_controls.seek_requested.connect(self._seek_timeline)
+        self.effect_controls.preset_saved.connect(self.effects_panel.refresh)
 
         main_layout.addLayout(center_layout, stretch=3)
 
@@ -121,6 +147,7 @@ class EditorView(QWidget):
         self.timeline_widget.clip_selected.connect(self._on_timeline_clip_selected)
         self.timeline_widget.playhead_changed.connect(self._on_timeline_scrubbed)
         self.timeline_widget.scene.timeline_changed.connect(self._on_timeline_changed)
+        self.timeline_widget.effects_modified.connect(self._on_effects_modified)
 
         self.player_widget.playback_tick.connect(self._on_player_tick)
         self.player_widget.play_requested.connect(self._start_timeline_playback)
@@ -137,6 +164,9 @@ class EditorView(QWidget):
 
     def _on_timeline_changed(self):
         """Une image étirée sur la timeline change la durée du lecteur."""
+        # Clip déplacé, coupé ou étiré : les effets sous la tête de lecture peuvent changer
+        self.effect_controls.refresh()
+        self._sync_effects(self.timeline_widget.get_playhead_time())
         clip = self._active_timeline_clip
         if (
             clip
@@ -202,6 +232,14 @@ class EditorView(QWidget):
         self.player_widget.set_effects([])
 
     def _on_timeline_clip_selected(self, clip_data: dict | None):
+        self.effect_controls.set_clip(clip_data)
+        if clip_data and is_adjustment_clip(clip_data):
+            # Calque d'effets : on amène la tête de lecture dessus pour voir son action
+            start_t = float(clip_data["start_time"])
+            end_t = start_t + float(clip_data["duration"])
+            if not (start_t <= self.timeline_widget.get_playhead_time() < end_t):
+                self._seek_timeline(start_t)
+            return
         if clip_data and clip_data.get("file_path"):
             self._active_timeline_clip = clip_data
             start_t = float(clip_data["start_time"])
@@ -217,9 +255,14 @@ class EditorView(QWidget):
                 auto_play=False,
                 duration_ms=self._clip_media_end_ms(clip_data),
             )
+            self._sync_effects(playhead_t)
+
+    def _seek_timeline(self, time_sec: float):
+        """Déplace la tête de lecture (navigation entre images clés, sélection d'un calque)."""
+        self.timeline_widget.set_playhead_from_player(time_sec)
+        self._on_timeline_scrubbed(time_sec)
 
     def _on_timeline_scrubbed(self, time_sec: float):
-        self._sync_effects(time_sec)
         clip = self.timeline_widget.get_clip_at(time_sec)
         if clip:
             self._activate_clip_at(
@@ -231,6 +274,7 @@ class EditorView(QWidget):
             self.player_widget.show_black_screen(
                 keep_playing=self.player_widget.is_playing()
             )
+        self._sync_effects(time_sec)
 
     def _start_timeline_playback(self):
         """Démarre la lecture du montage depuis la position actuelle de la tête de lecture."""
@@ -435,7 +479,56 @@ class EditorView(QWidget):
         self.player_widget.stop_and_release()
 
     def _on_effect_selected(self, effect_id: str):
-        pass
+        """Double-clic dans la bibliothèque : sur le clip sélectionné, sinon nouveau calque."""
+        if self.effect_controls.clip() is not None:
+            self.effect_controls.add_effect(effect_id)
+        else:
+            self.timeline_widget.add_adjustment_layer(
+                self.timeline_widget.get_playhead_time(),
+                [new_instance(effect_id)],
+                get_effect_info(effect_id).name,
+            )
+
+    def _on_preset_selected(self, name: str):
+        if self.effect_controls.clip() is not None:
+            self.effect_controls.add_preset(name)
+        else:
+            self.timeline_widget.add_adjustment_layer(
+                self.timeline_widget.get_playhead_time(), preset_effects(name), name
+            )
+
+    def _on_effects_edited(self):
+        """Réglage modifié dans « Options d'effet »."""
+        clip = self.effect_controls.clip()
+        if clip is not None:
+            item = self.timeline_widget.scene.item_for_clip(clip)
+            if item is not None:
+                item.update()
+        self._sync_effects(self.timeline_widget.get_playhead_time())
+
+    def _on_effects_modified(self, clip: dict):
+        """Pile modifiée depuis la timeline (dépôt, coller, menu contextuel)."""
+        if clip is self.effect_controls.clip():
+            self.effect_controls.refresh()
+        else:
+            self.effect_controls.set_clip(clip)
+        self._sync_effects(self.timeline_widget.get_playhead_time())
 
     def _sync_effects(self, time_sec: float):
-        self.player_widget.set_effects(self.timeline_widget.get_effects_at(time_sec))
+        """Calcule les effets à afficher à `time_sec` : ceux du clip affiché, puis les calques."""
+        tw = self.timeline_widget
+        adjustment = tw.get_adjustment_stack(time_sec)
+        driver = self._active_timeline_clip
+        base = resolve_clip(driver, time_sec) + adjustment if driver else adjustment
+
+        overlay = None
+        top = tw.get_clip_at(time_sec)
+        if (
+            top is not None
+            and driver is not None
+            and top["id"] != driver["id"]
+            and is_image(top["file_path"])
+        ):
+            overlay = resolve_clip(top, time_sec) + adjustment
+        self.player_widget.set_effects(base, overlay)
+        self.effect_controls.set_playhead(time_sec)
