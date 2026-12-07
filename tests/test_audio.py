@@ -160,6 +160,21 @@ def test_peak_and_normalize_target():
     assert abs(peak - 20 * np.log10(0.5)) < 0.1
 
 
+def test_remaining_pieces_after_reattach():
+    sound = _clip(start_time=5.0, in_point=0.0, duration=30.0)
+    # Le morceau de vidéo rattaché utilise le média de 10 à 20 s
+    assert ae.remaining_pieces(sound, 10.0, 20.0) == [(5.0, 0.0, 10.0), (25.0, 20.0, 10.0)]
+    assert ae.remaining_pieces(sound, 0.0, 10.0) == [(15.0, 10.0, 20.0)]
+    assert ae.remaining_pieces(sound, 0.0, 30.0) == []
+
+
+def test_link_group_survives_old_format():
+    assert ae.link_group({"id": "v", "audio_detached": True}) == "v"
+    assert ae.link_group({"id": "a", "linked_to": "v"}) == "v"
+    assert ae.link_group({"id": "x", "link_group": "g", "linked_to": "v"}) == "g"
+    assert ae.link_group({"id": "y"}) is None
+
+
 def test_old_project_clip_without_audio_settings():
     clip = _clip()
     clip.pop("audio", None)

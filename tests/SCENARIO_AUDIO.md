@@ -81,6 +81,12 @@ Ouvrir un nouveau projet et importer V1, V2 et M1 dans l'onglet Médias.
    - [ ] Le clip son disparaît et la vidéo retrouve son son.
 5. Sélectionner V1 et appuyer sur Ctrl+L.
    - [ ] Le son est de nouveau séparé.
+6. Couper la vidéo V1 (pas le son) à 3 s puis à 6 s, puis rattacher le son du morceau du milieu.
+   - [ ] Le morceau du milieu retrouve son son.
+   - [ ] Le clip son n'est plus présent qu'avant 3 s et après 6 s.
+   - [ ] Pendant la lecture, le son est entendu une seule fois sur toute la durée.
+7. Rattacher le son des deux autres morceaux.
+   - [ ] Il ne reste plus de clip son de V1 sur la piste audio. Séparer de nouveau le son de V1 (Ctrl+L sur chaque morceau) pour la suite.
 
 ## 5. Pistes
 

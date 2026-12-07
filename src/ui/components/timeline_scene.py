@@ -7,7 +7,7 @@ import math
 
 from src.processing import transitions as trx
 from src.processing.effect_stack import is_adjustment_clip, normalize_clip
-from src.processing.audio_engine import TRACK_VOLUME
+from src.processing.audio_engine import TRACK_VOLUME, link_group
 from src.ui.components.clip_item import AUDIO_EVENTS, ClipItem, EffectItem
 from src.ui.components.transition_item import TransitionItem
 
@@ -243,6 +243,10 @@ class TimelineScene(QGraphicsScene):
         target_item.update_geometry(self.pps, self.tracks)
 
         right_in = round(old_in + delta, 3)
+        # Vidéo au son séparé ou son séparé : les deux moitiés restent reliées
+        group = link_group(left_data)
+        if group and (left_data.get("audio_detached") or left_data.get("linked_to")):
+            left_data["link_group"] = group
         # Copie profonde : chaque moitié a ses propres réglages d'effets.
         # Les images clés sont en temps média, elles restent donc bien placées.
         right_data = copy.deepcopy(left_data)

@@ -98,6 +98,44 @@ def is_clip_audible(clip: dict) -> bool:
     return not (isinstance(audio, dict) and audio.get("muted"))
 
 
+MIN_PIECE_S = 0.05  # un reste de son plus court est abandonné
+
+
+def link_group(clip: dict) -> str | None:
+    """Groupe qui relie une vidéo à son son séparé.
+
+    Il est recopié quand on coupe un clip : chaque morceau de la vidéo et
+    chaque morceau du son restent ainsi reliés. Les projets plus anciens ne
+    gardaient que `linked_to` (identifiant de la vidéo d'origine).
+    """
+    if clip.get("link_group"):
+        return clip["link_group"]
+    if clip.get("linked_to"):
+        return clip["linked_to"]
+    if clip.get("audio_detached"):
+        return clip.get("id")
+    return None
+
+
+def media_range(clip: dict) -> tuple[float, float]:
+    in_point = float(clip.get("in_point", 0.0))
+    return in_point, in_point + float(clip["duration"])
+
+
+def remaining_pieces(clip: dict, m0: float, m1: float) -> list[tuple[float, float, float]]:
+    """Ce qui reste d'un clip une fois retirée la portion [m0, m1) de son média.
+
+    Renvoie des (début sur la timeline, in_point, durée), dans l'ordre.
+    """
+    a0, a1 = media_range(clip)
+    offset = float(clip["start_time"]) - a0  # temps timeline = temps média + offset
+    pieces = []
+    for p0, p1 in ((a0, min(a1, m0)), (max(a0, m1), a1)):
+        if p1 - p0 >= MIN_PIECE_S:
+            pieces.append((round(p0 + offset, 3), round(p0, 3), round(p1 - p0, 3)))
+    return pieces
+
+
 def audio_effects_of(clip: dict) -> list[dict]:
     out = []
     for inst in clip.get("effects") or []:

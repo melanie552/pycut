@@ -28,6 +28,9 @@ from src.processing.audio_engine import (
     clip_can_sound,
     clip_peak_db,
     default_clip_audio,
+    link_group,
+    media_range,
+    remaining_pieces,
 )
 from src.processing.effects_catalog import is_audio_effect
 
@@ -559,6 +562,8 @@ class TimelineWidget(QFrame):
         effects = clip.get("effects") or []
         audio = copy.deepcopy(clip_audio(clip))
         audio["muted"] = False
+        group = clip.get("link_group") or uuid.uuid4().hex
+        clip["link_group"] = group
         audio_clip = {
             "id": str(uuid.uuid4()),
             "name": clip.get("name", ""),
@@ -572,6 +577,7 @@ class TimelineWidget(QFrame):
             "effects": [e for e in effects if is_audio_effect(e.get("effect_id", ""))],
             "audio": audio,
             "linked_to": clip["id"],
+            "link_group": group,
         }
         clip["effects"] = [e for e in effects if not is_audio_effect(e.get("effect_id", ""))]
         clip["audio_detached"] = True
@@ -584,18 +590,36 @@ class TimelineWidget(QFrame):
         return audio_clip
 
     def reattach_audio(self, clip: dict) -> bool:
-        """Rend son son à une vidéo : les clips son qui en avaient été séparés sont retirés."""
+        """Rend son son à une vidéo.
+
+        Seule la portion du son séparé qui correspond à ce morceau de vidéo est
+        retirée (même passage du média). Si la vidéo a été coupée, le son des
+        autres morceaux reste sur sa piste audio.
+        """
         if not clip.get("audio_detached"):
             return False
-        linked = [c for c in self._media_clips() if c.get("linked_to") == clip.get("id")]
-        if linked:
-            first = linked[0]
-            clip["audio"] = copy.deepcopy(clip_audio(first))
-            clip.setdefault("effects", []).extend(
-                e for e in first.get("effects") or [] if is_audio_effect(e.get("effect_id", ""))
-            )
-            for c in linked:
-                self.scene.remove_clip(c)
+        group = link_group(clip)
+        m0, m1 = media_range(clip)
+        overlapping = []
+        for c in self._media_clips():
+            if c is clip or not c.get("linked_to") or link_group(c) != group:
+                continue
+            a0, a1 = media_range(c)
+            overlap = min(a1, m1) - max(a0, m0)
+            if overlap > 0:
+                overlapping.append((overlap, c))
+        if overlapping:
+            # Réglages du son repris du morceau qui couvre le plus la vidéo
+            source = max(overlapping, key=lambda o: o[0])[1]
+            clip["audio"] = copy.deepcopy(clip_audio(source))
+            clip["audio"]["muted"] = False
+            for inst in source.get("effects") or []:
+                if is_audio_effect(inst.get("effect_id", "")):
+                    dup = copy.deepcopy(inst)
+                    dup["uid"] = uuid.uuid4().hex
+                    clip.setdefault("effects", []).append(dup)
+            for _overlap, c in overlapping:
+                self._cut_out_media(c, m0, m1)
         clip["audio_detached"] = False
         item = self.scene.item_for_clip(clip)
         if item is not None:
@@ -604,6 +628,31 @@ class TimelineWidget(QFrame):
         self.scene.notify_effects_modified(clip)
         self.scene.notify_timeline_changed()
         return True
+
+    def _cut_out_media(self, clip: dict, m0: float, m1: float):
+        """Retire d'un clip son la portion [m0, m1) de son média (il peut en rester deux morceaux)."""
+        pieces = remaining_pieces(clip, m0, m1)
+        if not pieces:
+            self.scene.remove_clip(clip)
+            return
+        template = copy.deepcopy(clip)
+        for i, (start, in_point, duration) in enumerate(pieces):
+            target = clip if i == 0 else copy.deepcopy(template)
+            target.update({
+                "start_time": start,
+                "in_point": in_point,
+                "duration": duration,
+                "out_point": round(in_point + duration, 3),
+            })
+            if i == 0:
+                item = self.scene.item_for_clip(clip)
+                if item is not None:
+                    item.update_geometry(self.scene.pps, self.scene.tracks)
+            else:
+                target["id"] = str(uuid.uuid4())
+                for inst in target.get("effects") or []:
+                    inst["uid"] = uuid.uuid4().hex
+                self.scene.add_clip(target)
 
     def normalize_clips(self, clips: list[dict], target_db: float = -1.0) -> int:
         """Règle le volume pour que la crête du son atteigne `target_db`. Renvoie le nombre de clips réglés."""
