@@ -146,7 +146,8 @@ class EffectsPanelWidget(QFrame):
             info = get_effect_info(value)
             if info:
                 params = ", ".join(p.label for p in info.params)
-                self.lbl_description.setText(f"<b>{info.name}</b> — {info.description}<br><i>{params}</i>")
+                where = "<br>Effet audio, il agit sur le son du clip." if info.is_audio else ""
+                self.lbl_description.setText(f"<b>{info.name}</b> — {info.description}{where}<br><i>{params}</i>")
         elif kind == "transition":
             info = get_transition_info(value)
             if info:

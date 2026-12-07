@@ -1,7 +1,16 @@
+import copy
 import os
 import uuid
 from PyQt6.QtCore import QTimer, pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QMessageBox
+from PyQt6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+)
 
 from src.playback.image_decoder import is_image
 from src.playback.media_info import get_media_duration, has_video
@@ -11,6 +20,16 @@ from src.processing import effect_stack as fx
 from src.processing.effects_catalog import get_effect_info
 from src.processing import transitions as trx
 from src.ui.components.timeline_history import TimelineHistory
+from src.ui.components.clip_item import clip_fits_track
+from src.processing.audio_engine import (
+    CLIP_VOLUME,
+    TRACK_VOLUME,
+    clip_audio,
+    clip_can_sound,
+    clip_peak_db,
+    default_clip_audio,
+)
+from src.processing.effects_catalog import is_audio_effect
 
 ADJUSTMENT_DEFAULT_DURATION_S = 5.0
 
@@ -23,6 +42,7 @@ class TimelineWidget(QFrame):
     effects_modified = pyqtSignal(object)  # clip dont la pile d'effets a changé
     transition_selected = pyqtSignal(object)
     history_restored = pyqtSignal()
+    export_clip_audio_requested = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -133,6 +153,8 @@ class TimelineWidget(QFrame):
             lambda type_id, clip, edge: self.add_transition_on_edge(type_id, clip, edge)
         )
         self.view.snapping_toggled.connect(self.btn_snap.setChecked)
+        self.view.audio_action_requested.connect(self._on_audio_action)
+        self.view.track_action_requested.connect(self._on_track_action)
 
         self.history = TimelineHistory(self.scene, self)
         self.scene.timeline_changed.connect(self.history.schedule_now)
@@ -199,14 +221,27 @@ class TimelineWidget(QFrame):
     def split_at_playhead(self) -> bool:
         return self.scene.split_at(self.scene.playhead_time)
 
-    def _on_media_dropped(self, file_path: str, track_index: int, start_time: float):
+    def _track_for_media(self, file_path: str, track_index: int) -> int:
+        """Piste qui accepte le média, la plus proche de celle visée (créée au besoin).
+
+        Un son seul va sur une piste audio, une image sur une piste vidéo. Une
+        vidéo posée sur une piste audio n'y apporte que son son.
+        """
         tracks = self.scene.tracks
-        if 0 <= track_index < len(tracks) and tracks[track_index].get("type") == "effect":
-            # Pas de média sur une piste d'effets : on prend la piste média la plus proche
-            media_tracks = [i for i, t in enumerate(tracks) if t.get("type") != "effect"]
-            if not media_tracks:
-                return
-            track_index = min(media_tracks, key=lambda i: abs(i - track_index))
+        target_type = tracks[track_index].get("type", "video") if 0 <= track_index < len(tracks) else "video"
+        probe_clip = {"file_path": file_path}
+        if clip_fits_track(probe_clip, target_type):
+            return track_index
+        wanted = "video" if clip_fits_track(probe_clip, "video") else "audio"
+        candidates = [i for i, t in enumerate(tracks) if t.get("type") == wanted]
+        if not candidates:
+            self.scene.add_track(wanted)
+            tracks = self.scene.tracks
+            candidates = [i for i, t in enumerate(tracks) if t.get("type") == wanted]
+        return min(candidates, key=lambda i: abs(i - track_index))
+
+    def _on_media_dropped(self, file_path: str, track_index: int, start_time: float):
+        track_index = self._track_for_media(file_path, track_index)
         duration = get_media_duration(file_path)
         clip_data = {
             "id": str(uuid.uuid4()),
@@ -218,6 +253,7 @@ class TimelineWidget(QFrame):
             "in_point": 0.0,
             "out_point": duration,
             "media_duration": duration,
+            "audio": default_clip_audio(),
         }
         self.scene.add_clip(clip_data)
         self.scene.notify_timeline_changed()
@@ -414,6 +450,10 @@ class TimelineWidget(QFrame):
         )
         if not effects:
             return
+        if all(is_audio_effect(e["effect_id"]) for e in effects) and (
+            target is None or fx.is_adjustment_clip(target)
+        ):
+            return  # un effet audio se pose sur un clip qui a du son
         if target is not None:
             self.apply_effects_to_clip(target, effects)
         else:
@@ -451,6 +491,174 @@ class TimelineWidget(QFrame):
                 return item.clip_data
         return None
 
+    # Audio
+
+    def _selected_clips(self) -> list[dict]:
+        return [
+            i.clip_data for i in self.scene.selectedItems()
+            if hasattr(i, "clip_data") and not fx.is_adjustment_clip(i.clip_data)
+        ]
+
+    def _on_audio_action(self, action: str, clip: dict | None):
+        clips = [clip] if clip is not None else self._selected_clips()
+        if not clips:
+            return
+        if action == "toggle_mute":
+            self.toggle_mute(clips)
+        elif action == "detach":
+            for c in clips:
+                self.detach_audio(c)
+        elif action == "reattach":
+            for c in clips:
+                self.reattach_audio(c)
+        elif action == "normalize":
+            self.normalize_clips(clips)
+        elif action == "export":
+            self.export_clip_audio_requested.emit(clips[0])
+
+    def toggle_mute(self, clips: list[dict]):
+        """Coupe le son des clips (ou le rétablit si tous sont déjà muets)."""
+        clips = [c for c in clips if clip_can_sound(c)]
+        if not clips:
+            return
+        mute = not all(clip_audio(c).get("muted") for c in clips)
+        for c in clips:
+            clip_audio(c)["muted"] = mute
+            item = self.scene.item_for_clip(c)
+            if item is not None:
+                item.update()
+        self.scene.notify_effects_modified(clips[0])
+        self.scene.notify_timeline_changed()
+
+    def free_audio_track(self, start: float, end: float) -> int:
+        """Première piste audio libre sur [start, end) (une piste est ajoutée si besoin)."""
+        for i, track in enumerate(self.scene.tracks):
+            if track.get("type") != "audio":
+                continue
+            busy = any(
+                int(c.get("track_index", -1)) == i
+                and float(c["start_time"]) < end
+                and start < float(c["start_time"]) + float(c["duration"])
+                for c in self._media_clips()
+            )
+            if not busy:
+                return i
+        self.scene.add_track("audio")
+        return len(self.scene.tracks) - 1
+
+    def detach_audio(self, clip: dict) -> dict | None:
+        """Sépare le son d'une vidéo : il devient un clip indépendant sur une piste audio.
+
+        Les effets audio du clip partent avec le son, les effets vidéo restent sur l'image.
+        """
+        if not self.is_visual_clip(clip) or not clip_can_sound(clip) or clip.get("audio_detached"):
+            return None
+        start = float(clip["start_time"])
+        end = start + float(clip["duration"])
+        track_index = self.free_audio_track(start, end)
+        effects = clip.get("effects") or []
+        audio = copy.deepcopy(clip_audio(clip))
+        audio["muted"] = False
+        audio_clip = {
+            "id": str(uuid.uuid4()),
+            "name": clip.get("name", ""),
+            "file_path": clip["file_path"],
+            "track_index": track_index,
+            "start_time": start,
+            "duration": float(clip["duration"]),
+            "in_point": float(clip.get("in_point", 0.0)),
+            "out_point": float(clip.get("out_point", float(clip.get("in_point", 0.0)) + float(clip["duration"]))),
+            "media_duration": clip.get("media_duration", get_media_duration(clip["file_path"])),
+            "effects": [e for e in effects if is_audio_effect(e.get("effect_id", ""))],
+            "audio": audio,
+            "linked_to": clip["id"],
+        }
+        clip["effects"] = [e for e in effects if not is_audio_effect(e.get("effect_id", ""))]
+        clip["audio_detached"] = True
+        self.scene.add_clip(audio_clip)
+        item = self.scene.item_for_clip(clip)
+        if item is not None:
+            item.update()
+        self.scene.select_clip(audio_clip)
+        self.scene.notify_timeline_changed()
+        return audio_clip
+
+    def reattach_audio(self, clip: dict) -> bool:
+        """Rend son son à une vidéo : les clips son qui en avaient été séparés sont retirés."""
+        if not clip.get("audio_detached"):
+            return False
+        linked = [c for c in self._media_clips() if c.get("linked_to") == clip.get("id")]
+        if linked:
+            first = linked[0]
+            clip["audio"] = copy.deepcopy(clip_audio(first))
+            clip.setdefault("effects", []).extend(
+                e for e in first.get("effects") or [] if is_audio_effect(e.get("effect_id", ""))
+            )
+            for c in linked:
+                self.scene.remove_clip(c)
+        clip["audio_detached"] = False
+        item = self.scene.item_for_clip(clip)
+        if item is not None:
+            item.update()
+        self.scene.select_clip(clip)
+        self.scene.notify_effects_modified(clip)
+        self.scene.notify_timeline_changed()
+        return True
+
+    def normalize_clips(self, clips: list[dict], target_db: float = -1.0) -> int:
+        """Règle le volume pour que la crête du son atteigne `target_db`. Renvoie le nombre de clips réglés."""
+        done = 0
+        for clip in clips:
+            if not clip_can_sound(clip):
+                continue
+            peak = clip_peak_db(clip)
+            if peak is None:
+                continue
+            audio = clip_audio(clip)
+            normalize_audio_volume(audio, (target_db - peak) - float(audio["params"].get("volume", 0.0)))
+            item = self.scene.item_for_clip(clip)
+            if item is not None:
+                item.update()
+            done += 1
+        if done:
+            self.scene.notify_effects_modified(clips[0])
+            self.scene.notify_timeline_changed()
+        return done
+
+    def _on_track_action(self, action: str, track_index: int):
+        if not (0 <= track_index < len(self.scene.tracks)):
+            return
+        track = self.scene.tracks[track_index]
+        if action in ("muted", "solo"):
+            self.scene.toggle_track_flag(track_index, action)
+        elif action == "volume":
+            value, ok = QInputDialog.getDouble(
+                self,
+                "Volume de la piste",
+                f"Volume de « {track.get('name', '')} » (dB) :",
+                float(track.get("volume", 0.0) or 0.0),
+                TRACK_VOLUME.minimum,
+                TRACK_VOLUME.maximum,
+                1,
+            )
+            if ok:
+                self.scene.set_track_volume(track_index, value)
+        elif action == "reset_volume":
+            self.scene.set_track_volume(track_index, 0.0)
+        elif action == "rename":
+            name, ok = QInputDialog.getText(self, "Renommer la piste", "Nom :", text=track.get("name", ""))
+            if ok and name.strip():
+                track["name"] = name.strip()
+                self.scene._refresh_headers()
+                self.scene.notify_timeline_changed()
+
     def get_adjustment_stack(self, time_sec: float) -> list:
         """Effets des calques actifs à `time_sec`, prêts à être rendus."""
         return fx.adjustment_stack([i.clip_data for i in self.scene.clip_items], time_sec)
+
+
+def normalize_audio_volume(audio: dict, delta_db: float):
+    """Décale le volume du clip (valeur fixe et images clés) de `delta_db`."""
+    audio["params"]["volume"] = CLIP_VOLUME.clamp(float(audio["params"].get("volume", 0.0)) + delta_db)
+    for key in audio.get("keyframes", {}).get("volume", []):
+        key[1] = CLIP_VOLUME.clamp(float(key[1]) + delta_db)

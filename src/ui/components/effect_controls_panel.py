@@ -1,6 +1,10 @@
 """
 Panneau « Options d'effet » : la pile d'effets du clip sélectionné.
 
+Pour un clip qui porte du son, une carte « Son du clip » vient en tête :
+volume et balance (animables), son coupé, normalisation, séparation du son
+d'une vidéo.
+
 Chaque effet est une carte repliable (activer/contourner, monter, descendre,
 dupliquer, réinitialiser, supprimer). Chaque paramètre numérique a un
 chronomètre : une fois activé, toute modification crée ou met à jour une
@@ -29,6 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.processing import effect_stack as fx
+from src.processing.audio_engine import CLIP_PAN, CLIP_VOLUME, clip_audio, clip_can_sound
 from src.processing import transitions as trx
 from src.processing.effects_catalog import ParamDef, effects_by_category, get_effect_info
 from src.ui.components.effects_panel import EFFECT_MIME, PRESET_MIME
@@ -361,8 +366,12 @@ class _EffectCard(QFrame):
         body_layout.setContentsMargins(4, 2, 0, 0)
         body_layout.setSpacing(0)
         if info:
+            if info.is_audio and not info.animatable:
+                note = QLabel("Réglages fixes sur tout le clip (effet à mémoire).")
+                note.setStyleSheet("color: #8E7AA8; font-size: 10px;")
+                body_layout.addWidget(note)
             for pdef in info.params:
-                r = _ParamRow(panel, instance, pdef)
+                r = _ParamRow(panel, instance, pdef, animatable=info.animatable)
                 self.rows.append(r)
                 body_layout.addWidget(r)
         self.body.setVisible(not collapsed)
@@ -402,6 +411,109 @@ class _EffectCard(QFrame):
 
     def _toggle_enabled(self, checked: bool):
         self.instance["enabled"] = bool(checked)
+        self.panel.notify_changed(structure=True)
+
+    def refresh(self):
+        for r in self.rows:
+            if not r.is_editing():
+                r.refresh()
+
+
+class _AudioCard(QFrame):
+    """Son du clip : volume et balance animables, son coupé, normalisation, séparation."""
+
+    def __init__(self, panel: "EffectControlsPanel", clip: dict, can_detach: bool):
+        super().__init__()
+        self.panel = panel
+        self.clip = clip
+        self.audio = clip_audio(clip)
+        detached = bool(clip.get("audio_detached"))
+        muted = bool(self.audio.get("muted"))
+
+        self.setObjectName("effectCard")
+        self.setStyleSheet(
+            "#effectCard { background-color: #13283A; border: 1px solid %s; border-radius: 6px; }"
+            % ("#1F6E8C" if not (muted or detached) else "#34495E")
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 6)
+        layout.setSpacing(2)
+
+        header = QHBoxLayout()
+        header.setSpacing(4)
+        title = _ElidedLabel("♪  Son du clip")
+        title.setStyleSheet("color: %s; font-weight: bold;" % ("#7FDBFF" if not muted else "#7E8C99"))
+        header.addWidget(title, stretch=1)
+
+        self.chk_mute = QCheckBox("Muet")
+        self.chk_mute.setStyleSheet("color: #E0D0F0; font-size: 11px;")
+        self.chk_mute.setToolTip("Couper le son de ce clip (M dans la timeline)")
+        self.chk_mute.setChecked(muted)
+        self.chk_mute.setEnabled(not detached)
+        self.chk_mute.toggled.connect(self._toggle_mute)
+        header.addWidget(self.chk_mute)
+        header.addWidget(self._btn("⟲", "Volume et balance par défaut", self._reset))
+        layout.addLayout(header)
+
+        self.rows: list[_ParamRow] = []
+        if detached:
+            hint = QLabel("Le son de cette vidéo a été séparé sur une piste audio.")
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: #B892D6; font-size: 11px;")
+            layout.addWidget(hint)
+            actions = QHBoxLayout()
+            actions.addWidget(self._action("Rattacher le son", lambda: panel.audio_action.emit("reattach", clip)))
+            actions.addStretch()
+            layout.addLayout(actions)
+            return
+
+        for pdef in (CLIP_VOLUME, CLIP_PAN):
+            row = _ParamRow(panel, self.audio, pdef)
+            self.rows.append(row)
+            layout.addWidget(row)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(4)
+        actions.addWidget(self._action(
+            "Normaliser", lambda: panel.audio_action.emit("normalize", clip),
+            "Régler le volume pour que la crête du son atteigne -1 dB",
+        ))
+        if can_detach:
+            actions.addWidget(self._action(
+                "Séparer le son", lambda: panel.audio_action.emit("detach", clip),
+                "Mettre le son de la vidéo sur une piste audio, comme un clip indépendant (Ctrl+L)",
+            ))
+        actions.addWidget(self._action(
+            "Exporter…", lambda: panel.audio_action.emit("export", clip),
+            "Enregistrer le son de ce clip (avec ses effets) dans un fichier",
+        ))
+        actions.addStretch()
+        layout.addLayout(actions)
+
+    def _btn(self, text: str, tip: str, slot) -> QToolButton:
+        btn = QToolButton()
+        btn.setText(text)
+        btn.setToolTip(tip)
+        btn.setStyleSheet(_SMALL_BTN)
+        btn.clicked.connect(slot)
+        return btn
+
+    def _action(self, text: str, slot, tip: str = "") -> QToolButton:
+        btn = QToolButton()
+        btn.setText(text)
+        btn.setToolTip(tip)
+        btn.setStyleSheet(_TOOL_STYLE)
+        btn.clicked.connect(slot)
+        return btn
+
+    def _toggle_mute(self, checked: bool):
+        self.audio["muted"] = bool(checked)
+        self.panel.notify_changed(structure=True)
+
+    def _reset(self):
+        self.audio["params"] = {p.id: p.default for p in (CLIP_VOLUME, CLIP_PAN)}
+        self.audio["keyframes"] = {}
+        self.audio["interp"] = {}
         self.panel.notify_changed(structure=True)
 
     def refresh(self):
@@ -520,6 +632,7 @@ class EffectControlsPanel(QFrame):
     preset_saved = pyqtSignal()
     transition_changed = pyqtSignal(object)
     transition_removed = pyqtSignal(object)
+    audio_action = pyqtSignal(str, object)  # (action, clip) : détacher, rattacher, normaliser...
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -527,7 +640,8 @@ class EffectControlsPanel(QFrame):
         self._transition: dict | None = None
         self._transition_card: _TransitionCard | None = None
         self._timeline_time = 0.0
-        self._cards: list[_EffectCard] = []
+        self._cards: list = []
+        self._can_detach = lambda clip: False  # fourni par l'éditeur (dépend des pistes)
         self._collapsed: set[str] = set()
         self.setAcceptDrops(True)
         self._init_ui()
@@ -603,13 +717,22 @@ class EffectControlsPanel(QFrame):
 
     def _build_add_menu(self) -> QMenu:
         menu = QMenu(self)
-        for category, effects in effects_by_category():
-            sub = menu.addMenu(category)
-            for info in effects:
-                act = sub.addAction(f"{info.icon}  {info.name}")
-                act.setToolTip(info.description)
-                act.triggered.connect(lambda _=False, eid=info.id: self.add_effect(eid))
+        menu.setToolTipsVisible(True)
+        for domain in ("video", "audio"):
+            if domain == "audio":
+                menu.addSeparator()
+            for category, effects in effects_by_category(domain):
+                sub = menu.addMenu(category)
+                sub.setToolTipsVisible(True)
+                for info in effects:
+                    act = sub.addAction(f"{info.icon}  {info.name}")
+                    act.setToolTip(info.description)
+                    act.triggered.connect(lambda _=False, eid=info.id: self.add_effect(eid))
         return menu
+
+    def set_detach_check(self, predicate):
+        """`predicate(clip)` : le son de ce clip peut-il être séparé (vidéo sur piste vidéo) ?"""
+        self._can_detach = predicate
 
     def _fill_presets_menu(self):
         self.presets_menu.clear()
@@ -682,7 +805,13 @@ class EffectControlsPanel(QFrame):
             card.refresh()
 
     def add_effect(self, effect_id: str) -> bool:
-        if self._clip is None or get_effect_info(effect_id) is None:
+        info = get_effect_info(effect_id)
+        if self._clip is None or info is None:
+            return False
+        if info.is_audio and fx.is_adjustment_clip(self._clip):
+            QMessageBox.information(
+                self, "PyCut", "Un effet audio s'applique au son d'un clip, pas à un calque d'effets."
+            )
             return False
         self._effects().append(fx.new_instance(effect_id))
         self.notify_changed(structure=True)
@@ -811,6 +940,10 @@ class EffectControlsPanel(QFrame):
         else:
             kind = "Calque d'effets" if fx.is_adjustment_clip(self._clip) else "Clip"
             self.lbl_clip.setText(f"<b>{kind}</b> : {self._clip.get('name', '')}")
+            if not fx.is_adjustment_clip(self._clip) and clip_can_sound(self._clip):
+                audio_card = _AudioCard(self, self._clip, self._can_detach(self._clip))
+                self._cards.append(audio_card)
+                self.cards_layout.addWidget(audio_card)
             effects = self._effects()
             for i, inst in enumerate(effects):
                 card = _EffectCard(self, inst, i, len(effects))

@@ -183,7 +183,7 @@ class PlayerWidget(QWidget):
 
         controls_layout = QHBoxLayout()
 
-        self.btn_import = QPushButton("📁 Importer Vidéo")
+        self.btn_import = QPushButton("📁 Importer Média")
         self.btn_import.setStyleSheet(
             "background-color: #5D2A80; color: white; padding: 6px 12px;"
             " border-radius: 4px;"

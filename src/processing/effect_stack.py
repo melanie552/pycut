@@ -320,6 +320,43 @@ BUILTIN_PRESETS: dict[str, list[tuple[str, dict]]] = {
     "Fondu au noir (1 s)": [
         ("fade", {"fade_in": 1.0, "fade_out": 1.0, "color": "black"}),
     ],
+    "Son - Voix off claire": [
+        ("audio_highpass", {"freq": 80.0}),
+        ("audio_eq3", {"bass": -2.0, "treble": 3.0}),
+        ("audio_deesser", {"intensity": 40.0}),
+        ("audio_compressor", {"threshold": -20.0, "ratio": 3.0, "makeup": 4.0}),
+        ("audio_limiter", {"ceiling": -1.0}),
+    ],
+    "Son - Voix radio": [
+        ("audio_highpass", {"freq": 300.0, "steep": True}),
+        ("audio_lowpass", {"freq": 3400.0, "steep": True}),
+        ("audio_compressor", {"threshold": -24.0, "ratio": 6.0, "makeup": 6.0}),
+        ("audio_saturation", {"drive": 8.0, "mode": "tube", "mix": 40.0, "output": -3.0}),
+    ],
+    "Son - Téléphone": [
+        ("audio_bandpass", {"center": 1500.0, "width": 1.5}),
+        ("audio_saturation", {"drive": 10.0, "mode": "hard", "mix": 30.0, "output": -3.0}),
+        ("audio_mono", {"amount": 100.0}),
+    ],
+    "Son - Mégaphone": [
+        ("audio_bandpass", {"center": 2000.0, "width": 1.2}),
+        ("audio_saturation", {"drive": 24.0, "mode": "hard", "mix": 80.0, "output": -8.0}),
+        ("audio_mono", {"amount": 100.0}),
+    ],
+    "Son - Grande salle": [
+        ("audio_reverb", {"size": 80.0, "decay": 70.0, "damping": 40.0, "mix": 35.0}),
+    ],
+    "Son - Sous l'eau": [
+        ("audio_lowpass", {"freq": 450.0, "steep": True}),
+        ("audio_chorus", {"speed": 0.3, "depth": 80.0, "mix": 60.0}),
+    ],
+    "Son - Voix grave": [("audio_pitch", {"semitones": -4})],
+    "Son - Voix aiguë": [("audio_pitch", {"semitones": 5})],
+    "Son - Musique de fond": [
+        ("audio_eq3", {"mid": -3.0, "mid_freq": 1500.0}),
+        ("audio_gain", {"gain": -12.0}),
+        ("audio_fade", {"fade_in": 2.0, "fade_out": 3.0}),
+    ],
 }
 
 

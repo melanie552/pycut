@@ -1,3 +1,4 @@
+import copy
 from pathlib import Path
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
@@ -31,8 +32,17 @@ from src.ui.components.timeline_widget import TimelineWidget
 from src.ui.components.effects_panel import EffectsPanelWidget
 from src.ui.components.effect_controls_panel import EffectControlsPanel
 from src.processing.effect_stack import is_adjustment_clip, new_instance, preset_effects, resolve_clip
-from src.processing.effects_catalog import get_effect_info
-from src.processing.exporter import ExportWorker
+from src.processing.effects_catalog import get_effect_info, is_audio_effect
+from src.processing.exporter import AUDIO_FORMATS, AudioExportWorker, ExportWorker
+
+_EXPORT_FILTERS = {
+    "Vidéo MP4 (*.mp4)": ".mp4",
+    "Son seul WAV (*.wav)": ".wav",
+    "Son seul MP3 (*.mp3)": ".mp3",
+    "Son seul FLAC (*.flac)": ".flac",
+    "Son seul AAC (*.m4a)": ".m4a",
+}
+_AUDIO_FILTERS = ";;".join(k for k, v in _EXPORT_FILTERS.items() if v != ".mp4")
 
 _TABS_STYLE = """
     QTabWidget::pane { border: none; }
@@ -175,6 +185,11 @@ class EditorView(QWidget):
         self.timeline_widget.transition_selected.connect(self._on_transition_selected)
         self.timeline_widget.history_restored.connect(self._on_history_restored)
         self.timeline_widget.history.changed.connect(self._update_history_buttons)
+        self.effect_controls.audio_action.connect(self.timeline_widget._on_audio_action)
+        self.effect_controls.set_detach_check(
+            lambda c: self.timeline_widget.is_visual_clip(c) and not c.get("audio_detached")
+        )
+        self.timeline_widget.export_clip_audio_requested.connect(self._export_clip_audio)
         self.effect_controls.effects_changed.connect(self.timeline_widget.history.schedule)
         self.effect_controls.structure_changed.connect(self.timeline_widget.history.schedule_now)
 
@@ -494,35 +509,63 @@ class EditorView(QWidget):
             return
 
         default_name = f"{self.project_name}.mp4"
-        path, _ = QFileDialog.getSaveFileName(
+        path, chosen = QFileDialog.getSaveFileName(
             self,
-            "Exporter la vidéo",
+            "Exporter le montage",
             str(Path.home() / "Videos" / default_name),
-            "Vidéo MP4 (*.mp4)",
+            ";;".join(_EXPORT_FILTERS),
         )
         if not path:
             return
-        if not path.lower().endswith(".mp4"):
-            path += ".mp4"
+        ext = Path(path).suffix.lower()
+        if ext not in AUDIO_FORMATS and ext != ".mp4":
+            ext = _EXPORT_FILTERS.get(chosen, ".mp4")
+            path += ext
 
+        transitions = self.timeline_widget.get_transitions()
+        if ext in AUDIO_FORMATS:
+            worker = AudioExportWorker(tracks, clips, transitions, 0.0, total_duration, path, parent=self)
+        else:
+            worker = ExportWorker(tracks, clips, total_duration, path, transitions=transitions, parent=self)
+        self._start_export(worker, "Export en cours…")
+
+    def _start_export(self, worker, label: str):
         # On met la lecture en pause pour libérer le CPU pendant l'export
         self.player_widget.pause_playback()
 
-        self._export_dialog = QProgressDialog("Export en cours…", "Annuler", 0, 100, self)
+        self._export_dialog = QProgressDialog(label, "Annuler", 0, 100, self)
         self._export_dialog.setWindowTitle("Exporter")
         self._export_dialog.setMinimumDuration(0)
         self._export_dialog.setAutoClose(False)
         self._export_dialog.setAutoReset(False)
 
-        self._export_worker = ExportWorker(
-            tracks, clips, total_duration, path,
-            transitions=self.timeline_widget.get_transitions(), parent=self,
+        self._export_worker = worker
+        worker.progress.connect(self._export_dialog.setValue)
+        worker.finished_ok.connect(self._on_export_done)
+        worker.failed.connect(self._on_export_failed)
+        self._export_dialog.canceled.connect(worker.cancel)
+        worker.start()
+
+    def _export_clip_audio(self, clip: dict):
+        """Enregistre le son d'un clip (volume, balance et effets compris) dans un fichier."""
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+        name = Path(clip.get("name") or "son").stem
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Exporter le son du clip", str(Path.home() / "Music" / f"{name}.wav"), _AUDIO_FILTERS
         )
-        self._export_worker.progress.connect(self._export_dialog.setValue)
-        self._export_worker.finished_ok.connect(self._on_export_done)
-        self._export_worker.failed.connect(self._on_export_failed)
-        self._export_dialog.canceled.connect(self._export_worker.cancel)
-        self._export_worker.start()
+        if not path:
+            return
+        if Path(path).suffix.lower() not in AUDIO_FORMATS:
+            path += _EXPORT_FILTERS.get(chosen, ".wav")
+        solo = copy.deepcopy(clip)
+        solo["track_index"] = 0
+        solo["audio_detached"] = False
+        solo.setdefault("audio", {})["muted"] = False
+        worker = AudioExportWorker(
+            [{"type": "audio"}], [solo], [], float(clip["start_time"]), float(clip["duration"]), path, parent=self
+        )
+        self._start_export(worker, "Export du son…")
 
     def _close_export_dialog(self):
         if self._export_dialog is not None:
@@ -532,7 +575,7 @@ class EditorView(QWidget):
 
     def _on_export_done(self, path: str):
         self._close_export_dialog()
-        QMessageBox.information(self, "PyCut", f"Vidéo exportée :\n{path}")
+        QMessageBox.information(self, "PyCut", f"Fichier exporté :\n{path}")
 
     def _on_export_failed(self, message: str):
         self._close_export_dialog()
@@ -548,6 +591,10 @@ class EditorView(QWidget):
         """Double-clic dans la bibliothèque : sur le clip sélectionné, sinon nouveau calque."""
         if self.effect_controls.clip() is not None:
             self.effect_controls.add_effect(effect_id)
+        elif is_audio_effect(effect_id):
+            QMessageBox.information(
+                self, "PyCut", "Sélectionnez d'abord dans la timeline le clip dont vous voulez traiter le son."
+            )
         else:
             self.timeline_widget.add_adjustment_layer(
                 self.timeline_widget.get_playhead_time(),
@@ -558,6 +605,10 @@ class EditorView(QWidget):
     def _on_preset_selected(self, name: str):
         if self.effect_controls.clip() is not None:
             self.effect_controls.add_preset(name)
+        elif all(is_audio_effect(e["effect_id"]) for e in preset_effects(name)):
+            QMessageBox.information(
+                self, "PyCut", "Sélectionnez d'abord dans la timeline le clip dont vous voulez traiter le son."
+            )
         else:
             self.timeline_widget.add_adjustment_layer(
                 self.timeline_widget.get_playhead_time(), preset_effects(name), name

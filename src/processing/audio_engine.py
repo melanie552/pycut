@@ -236,6 +236,10 @@ class AudioCache:
                 self._pcm[path] = result
             self._lock.notify_all()
         if not failed:
+            try:
+                self.peaks(path)  # calculées ici plutôt qu'au premier dessin (fichiers longs)
+            except Exception:
+                traceback.print_exc()
             for callback in list(self._listeners):
                 try:
                     callback(path)

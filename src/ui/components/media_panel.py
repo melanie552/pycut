@@ -9,10 +9,11 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from src.playback.media_info import AUDIO_EXTENSIONS as _AUDIO_EXTENSIONS
 from src.ui.components.media_list_widget import MediaListWidget
 
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
-AUDIO_EXTENSIONS = {".mp3", ".wav"}
+AUDIO_EXTENSIONS = set(_AUDIO_EXTENSIONS)
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
 
 def get_media_type(path: str) -> str | None:
