@@ -90,7 +90,10 @@ class ExportWorker(QThread):
         try:
             video_clips = [c for c in self.clips if self._is_video_clip(c)]
             if not video_clips:
-                self.failed.emit("Aucun clip vidéo à exporter.")
+                self.failed.emit(
+                    "Aucun clip vidéo à exporter.\n"
+                    "Pour n'exporter que le son, choisissez un format audio (WAV, MP3, FLAC ou M4A)."
+                )
                 return
 
             # Résolution = celle du premier clip vidéo (par ordre sur la timeline)
