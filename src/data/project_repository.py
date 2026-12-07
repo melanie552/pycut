@@ -1,27 +1,11 @@
-"""
-Couche d'accès aux données pour les projets (CRUD).
+"""Couche d'accès aux données pour les projets (CRUD)."""
 
-La vue (home_view.py) ne doit jamais appeler sqlite3 directement :
-elle passe uniquement par ces fonctions. Ça isole le SQL et permet
-de changer de mécanisme de stockage plus tard sans toucher à l'UI.
-"""
-
-from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from .database import get_connection
-
-
-@dataclass
-class Project:
-    id: Optional[int]
-    name: str
-    file_path: str
-    thumbnail_path: Optional[str]
-    duration: Optional[float]
-    created_at: str
-    updated_at: str
+from .project import Project
 
 
 def create_project(
@@ -30,7 +14,7 @@ def create_project(
     thumbnail_path: Optional[str] = None,
     duration: Optional[float] = None,
 ) -> Project:
-    """Enregistre un nouveau projet dans le registre (à appeler à la création d'un projet)."""
+    """Enregistre un nouveau projet dans le registre."""
     now = datetime.now(timezone.utc).isoformat()
     with get_connection() as conn:
         cursor = conn.execute(
@@ -47,7 +31,7 @@ def update_project(
     thumbnail_path: Optional[str] = None,
     duration: Optional[float] = None,
 ) -> None:
-    """À appeler à chaque sauvegarde du projet, pour rafraîchir 'dernière modification'."""
+    """Rafraîchit 'dernière modification' et les métadonnées du projet."""
     now = datetime.now(timezone.utc).isoformat()
     with get_connection() as conn:
         conn.execute(
@@ -62,7 +46,7 @@ def update_project(
 
 
 def list_recent_projects(limit: int = 20) -> list[Project]:
-    """Projets triés par date de modification décroissante, pour l'écran d'accueil."""
+    """Projets triés par date de modification décroissante."""
     with get_connection() as conn:
         rows = conn.execute(
             "SELECT * FROM projects ORDER BY updated_at DESC LIMIT ?",
@@ -71,16 +55,30 @@ def list_recent_projects(limit: int = 20) -> list[Project]:
         return [Project(**dict(row)) for row in rows]
 
 
-def delete_project(project_id: int) -> None:
-    """Retire un projet du registre. Ne supprime PAS le fichier .pycut sur le disque
-    (à gérer séparément si tu veux proposer 'supprimer aussi le fichier')."""
+def delete_project(project_id: int, delete_files: bool = False) -> list[str]:
+    """Retire un projet du registre et optionnellement ses fichiers associés."""
     with get_connection() as conn:
+        row = conn.execute(
+            "SELECT file_path, thumbnail_path FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         conn.commit()
 
+    failed: list[str] = []
+    if delete_files and row:
+        for path in (row["file_path"], row["thumbnail_path"]):
+            if not path:
+                continue
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                failed.append(path)
+    return failed
+
 
 def get_project_by_path(file_path: str) -> Optional[Project]:
-    """Utile pour vérifier si un fichier .pycut ouvert existe déjà dans le registre."""
+    """Récupère un projet existant à partir de son chemin .pycut."""
     with get_connection() as conn:
         row = conn.execute(
             "SELECT * FROM projects WHERE file_path = ?", (file_path,)
