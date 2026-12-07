@@ -4,7 +4,7 @@ from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QMessageBox
 
 from src.playback.image_decoder import is_image
-from src.playback.media_info import get_media_duration
+from src.playback.media_info import get_media_duration, has_video
 from src.ui.components.timeline_scene import TimelineScene
 from src.ui.components.timeline_view import TimelineView
 from src.processing import effect_stack as fx
@@ -241,9 +241,22 @@ class TimelineWidget(QFrame):
     def _media_clips(self) -> list[dict]:
         return [i.clip_data for i in self.scene.clip_items if not fx.is_adjustment_clip(i.clip_data)]
 
+    def is_visual_clip(self, clip: dict) -> bool:
+        """Clip qui s'affiche dans le lecteur : image ou vidéo posée sur une piste vidéo."""
+        if fx.is_adjustment_clip(clip) or not clip.get("file_path"):
+            return False
+        idx = int(clip.get("track_index", 0))
+        tracks = self.scene.tracks
+        if 0 <= idx < len(tracks) and tracks[idx].get("type") != "video":
+            return False
+        return is_image(clip["file_path"]) or has_video(clip["file_path"])
+
+    def _visual_clips(self) -> list[dict]:
+        return [c for c in self._media_clips() if self.is_visual_clip(c)]
+
     def get_clip_at(self, time_sec: float) -> dict | None:
         candidates = [
-            c for c in self._media_clips()
+            c for c in self._visual_clips()
             if c["start_time"] <= time_sec < c["start_time"] + c["duration"]
         ]
         if not candidates:
@@ -254,7 +267,7 @@ class TimelineWidget(QFrame):
     def get_media_clip_at(self, time_sec: float) -> dict | None:
         """Clip vidéo/audio (hors images) prioritaire à `time_sec` : il pilote horloge et son."""
         candidates = []
-        for c in self._media_clips():
+        for c in self._visual_clips():
             if is_image(c["file_path"]):
                 continue
             if c["start_time"] <= time_sec < (c["start_time"] + c["duration"]):
@@ -265,7 +278,7 @@ class TimelineWidget(QFrame):
         return candidates[0]
 
     def get_next_clip_after(self, time_sec: float) -> dict | None:
-        upcoming = [c for c in self._media_clips() if c["start_time"] >= time_sec - 0.05]
+        upcoming = [c for c in self._visual_clips() if c["start_time"] >= time_sec - 0.05]
         if not upcoming:
             return None
         upcoming.sort(key=lambda c: (c["start_time"], c["track_index"]))

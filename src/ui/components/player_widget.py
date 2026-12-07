@@ -1,6 +1,6 @@
 from pathlib import Path
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon, QImage, QPainter
+from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter
 from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QWidget,
     QComboBox
 )
+import os
 import time
 
 import cv2
@@ -22,6 +23,8 @@ from src.processing.transitions import TransitionFrame, blend
 from src.playback.audio_mixer_stream import AudioMixerStream
 from src.playback.image_decoder import ImageDecoder, is_image, load_qimage
 from src.playback.master_clock import MasterClock
+from src.playback.media_info import probe
+from src.ui.components.audio_meter import AudioLevelMeter, MonitorVolume
 from src.playback.video_decoder import VideoDecoder
 from src.ui.components.hold_button import HoldButton
 
@@ -106,6 +109,7 @@ class PlayerWidget(QWidget):
         self._in_black_screen: bool = False
         self._scrubbing_slider: bool = False
         self._overlay_path: str | None = None
+        self._audio_only = False  # aperçu d'un fichier son (pas d'image)
 
         self.clock = MasterClock()
         self.video_decoder = VideoDecoder(parent=self)
@@ -215,6 +219,13 @@ class PlayerWidget(QWidget):
         controls_layout.addWidget(self.btn_frame_forward)
         controls_layout.addWidget(self.lbl_time)
         controls_layout.addStretch()
+
+        self.monitor_volume = MonitorVolume()
+        self.monitor_volume.volume_changed.connect(self.audio_stream.set_volume)
+        self.monitor_volume.mute_toggled.connect(self.audio_stream.set_muted)
+        controls_layout.addWidget(self.monitor_volume)
+        self.level_meter = AudioLevelMeter(self.audio_stream.levels)
+        controls_layout.addWidget(self.level_meter)
 
         self.btn_fx = QPushButton("fx")
         self.btn_fx.setCheckable(True)
@@ -451,20 +462,28 @@ class PlayerWidget(QWidget):
 
     def open_file(self):
         file_name, _ = QFileDialog.getOpenFileName(
-            self, "Sélectionner une vidéo", "", "Vidéos (*.mp4 *.avi *.mov *.mkv)"
+            self,
+            "Sélectionner un média",
+            "",
+            "Médias (*.mp4 *.avi *.mov *.mkv *.mp3 *.wav *.ogg *.flac *.m4a *.aac *.opus)",
         )
         if file_name:
             self.load_video(file_name, seek_ms=0, auto_play=True)
 
-    def show_black_screen(self, keep_playing: bool = False):
-        """Affiche un écran noir net et coupe l'audio actif."""
+    def show_black_screen(self, keep_playing: bool = False, keep_audio: bool = False):
+        """Affiche un écran noir net. Le son de la timeline continue si `keep_audio`."""
         self._in_black_screen = True
+        self._audio_only = False
         self.set_overlay_image(None)
         self._display_image(None)
         self.decoder.set_playing(False)
-        self.audio_stream.pause()
+        if not (keep_playing and keep_audio):
+            self.audio_stream.pause()
 
         if keep_playing:
+            if keep_audio:
+                self.audio_stream.set_speed(self.clock.speed, at=self.clock.current_time())
+                self.audio_stream.play()
             self.clock.start()
             self._tick_timer.start()
             self._apply_icon(self.btn_play, "pause.png")
@@ -473,18 +492,81 @@ class PlayerWidget(QWidget):
             self._tick_timer.stop()
             self._apply_icon(self.btn_play, "play.png")
 
+    def play_gap(self, timeline_time: float, keep_playing: bool):
+        """Aucune image à `timeline_time` : écran noir, mais le son de la timeline continue.
+
+        L'horloge porte alors directement le temps de la timeline (décalage nul).
+        """
+        continuous = keep_playing and self.is_playing() and self.audio_stream.mode == "timeline"
+        if not continuous:
+            self.audio_stream.pause()
+        self.audio_stream.use_timeline()
+        self.audio_stream.set_offset(0.0)
+        if continuous:
+            self.clock.seek_silent(timeline_time)
+            self.audio_stream.continue_at(timeline_time)
+        else:
+            self.clock.seek(timeline_time)
+        self.show_black_screen(keep_playing=keep_playing, keep_audio=keep_playing)
+
+    def _audio_placeholder(self, file_path: str) -> QImage:
+        """Image affichée pendant l'aperçu d'un fichier son."""
+        image = QImage(1280, 720, QImage.Format.Format_RGB888)
+        image.fill(QColor("#120822"))
+        painter = QPainter(image)
+        painter.setPen(QColor("#9B59B6"))
+        painter.setFont(QFont("Sans", 120))
+        painter.drawText(image.rect().adjusted(0, -80, 0, -80), Qt.AlignmentFlag.AlignCenter, "♪")
+        painter.setPen(QColor("#E0B0FF"))
+        painter.setFont(QFont("Sans", 28, QFont.Weight.Bold))
+        painter.drawText(image.rect().adjusted(40, 200, -40, 0), Qt.AlignmentFlag.AlignCenter, os.path.basename(file_path))
+        painter.end()
+        return image
+
     def load_video(
         self,
         file_path: str,
         seek_ms: int = 0,
         auto_play: bool = True,
         duration_ms: int | None = None,
+        timeline_offset: float | None = None,
     ):
-        """Charge ou réutilise la source (vidéo ou image), positionne à `seek_ms`.
+        """Charge ou réutilise la source (vidéo, image ou son), positionne à `seek_ms`.
 
         `duration_ms` n'est utilisé que pour les images (durée du clip sur la timeline).
+        `timeline_offset` (début du clip - in_point) indique que le clip vient de la
+        timeline : le son joué est alors celui de toute la timeline. Sans lui, on
+        écoute le fichier seul (aperçu).
         """
+        seek_sec = max(0.0, seek_ms / 1000.0)
+        info = probe(file_path)
+        audio_only = not is_image(file_path) and not info.has_video
+        if audio_only and timeline_offset is not None:
+            # Un son seul n'a pas d'image : écran noir, la timeline continue de jouer
+            self.play_gap(timeline_offset + seek_sec, keep_playing=auto_play)
+            return
+
+        continuous = (
+            timeline_offset is not None
+            and auto_play
+            and self.is_playing()
+            and self.audio_stream.mode == "timeline"
+        )
         self._in_black_screen = False
+        self.clock.pause()
+        if not continuous:
+            self.audio_stream.pause()
+        if timeline_offset is None:
+            self.audio_stream.set_preview(file_path)
+            self.audio_stream.set_offset(0.0)
+        else:
+            self.audio_stream.use_timeline()
+            self.audio_stream.set_offset(timeline_offset)
+
+        if audio_only:
+            self._load_audio_only(file_path, info.duration, seek_sec, auto_play)
+            return
+        self._audio_only = False
         is_img = self._select_decoder(file_path)
         if is_img:
             self.set_overlay_image(None)  # une image pilote seule : pas de calque
@@ -501,10 +583,6 @@ class PlayerWidget(QWidget):
             and self.video_path == file_path
             and self.decoder.path == file_path
         )
-        seek_sec = max(0.0, seek_ms / 1000.0)
-
-        self.clock.pause()
-        self.audio_stream.pause()
         if not same_source:
             try:
                 if is_img:
@@ -521,10 +599,13 @@ class PlayerWidget(QWidget):
             self.video_path = file_path
             self._duration_ms = int(round(self.decoder.duration * 1000))
             self.slider.setRange(0, self._duration_ms)
-            if not is_img:
-                self.audio_stream.load_source(file_path, seek_sec=seek_sec)
 
-        self.clock.seek(seek_sec)  # recale aussi l'audio
+        if continuous:
+            # Changement de clip en pleine lecture : le son de la timeline ne s'interrompt pas
+            self.clock.seek_silent(seek_sec)
+            self.audio_stream.continue_at(seek_sec)
+        else:
+            self.clock.seek(seek_sec)  # recale aussi l'audio
         self.decoder.seek(seek_sec)
         self._update_time_label(int(round(seek_sec * 1000)), self._duration_ms)
 
@@ -532,6 +613,27 @@ class PlayerWidget(QWidget):
             self._start_playback()
         else:
             self.decoder.set_playing(False)
+            self._tick_timer.stop()
+            self._apply_icon(self.btn_play, "play.png")
+
+    def _load_audio_only(self, file_path: str, duration: float, seek_sec: float, auto_play: bool):
+        """Aperçu d'un fichier son : image fixe, l'horloge suit le son."""
+        self._audio_only = True
+        self.set_overlay_image(None)
+        self.decoder.set_playing(False)
+        self.decoder = self.video_decoder
+        self.video_decoder.close()
+        self.video_path = file_path
+        self._duration_ms = int(round(duration * 1000))
+        self.slider.setRange(0, self._duration_ms)
+        for btn in (self.btn_play, self.btn_rewind, self.btn_fast_forward, self.btn_frame_forward, self.btn_frame_backward):
+            btn.setEnabled(True)
+        self._display_image(self._audio_placeholder(file_path), smooth=True)
+        self.clock.seek(seek_sec)
+        self._update_time_label(int(round(seek_sec * 1000)), self._duration_ms)
+        if auto_play:
+            self._start_playback()
+        else:
             self._tick_timer.stop()
             self._apply_icon(self.btn_play, "play.png")
 
@@ -606,6 +708,10 @@ class PlayerWidget(QWidget):
         if not self._in_black_screen and self.decoder.path is not None:
             self.decoder.seek(seek_sec)
 
+    def pause_playback(self):
+        if self.is_playing():
+            self.toggle_play()
+
     def _on_tick(self):
         if not self.clock.is_running:
             self._tick_timer.stop()
@@ -618,6 +724,11 @@ class PlayerWidget(QWidget):
             return
 
         pos_ms = int(round(now_t * 1000))
+
+        if self._audio_only and self._duration_ms and pos_ms >= self._duration_ms:
+            self.toggle_play()  # fin du fichier son
+            self.set_position(self._duration_ms)
+            return
 
         if self.decoder.path is not None:
             self.decoder.set_clock_hint(now_t)
