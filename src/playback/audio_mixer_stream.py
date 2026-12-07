@@ -108,7 +108,8 @@ class AudioMixerStream:
     CHANNELS = 2
     FRAME_BYTES = CHANNELS * 2  # int16 stéréo
     SINK_BUFFER_SEC = 0.10
-    OUTPUT_LATENCY_SEC = 0.08  # retard estimé entre lecture du PCM et son audible
+    OUTPUT_LATENCY_SEC = 0.08  # retard estimé quand la sortie n'est pas mesurable
+    DEVICE_LATENCY_SEC = 0.03  # retard du serveur son (PipeWire / PulseAudio) après la carte
     PREFILL_SEC = 0.45  # court : une modification de la timeline s'entend vite
     PAUSED_PREFILL_SEC = 0.25
     BLOCK = 2048
@@ -160,6 +161,7 @@ class AudioMixerStream:
         self._peak = [0.0, 0.0]
         self._peak_time = 0.0
         self._tempo_pts = 0
+        self._silence_bytes = 0  # silence fourni à la carte depuis son démarrage
 
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -267,6 +269,8 @@ class AudioMixerStream:
             self._reset_buffer(reset_pos)
             self._seek_req = reset_pos
             self._cond.notify_all()
+        if self._sink_started:
+            self._restart_sink()
 
     def seek(self, seconds: float, force: bool = False):
         """Positionne le son au temps lecteur `seconds` (converti en temps timeline)."""
@@ -300,9 +304,7 @@ class AudioMixerStream:
             self._playing = True
             self._cond.notify_all()
         if self._has_source and self._sink is not None and not self._sink_started:
-            self._sink.start(self._device)
-            self._sink_started = True
-            self._apply_volume()
+            self._start_sink()
 
     def pause(self):
         pos = self.clock_position()
@@ -317,12 +319,19 @@ class AudioMixerStream:
     def is_playing(self) -> bool:
         return self._playing and self._sink_started
 
+    def _start_sink(self):
+        """Démarre la carte son : son compteur de temps joué repart de zéro avec le tampon."""
+        with self._cond:
+            self._silence_bytes = 0
+        self._sink.start(self._device)
+        self._sink_started = True
+        self._apply_volume()
+
     def _restart_sink(self):
         if self._sink is None:
             return
         self._sink.stop()
-        self._sink.start(self._device)
-        self._apply_volume()
+        self._start_sink()
 
     # Volume d'écoute (n'agit pas sur l'export)
 
@@ -360,9 +369,16 @@ class AudioMixerStream:
             return None
         if self._consumed == 0:  # l'audio n'a pas encore démarré : ne pilote pas l'horloge
             return None
-        played_pcm_sec = self._consumed / (self.SAMPLE_RATE * self.FRAME_BYTES)
-        media_elapsed = max(0.0, played_pcm_sec - self.OUTPUT_LATENCY_SEC) * self._speed
-        return self._base + media_elapsed
+        bytes_per_sec = self.SAMPLE_RATE * self.FRAME_BYTES
+        delivered = self._consumed / bytes_per_sec
+        if self._sink is not None and self._sink_started:
+            # La carte prend le son par gros paquets (jusqu'à 0,2 s d'avance) : on se fie
+            # à ce qu'elle a réellement joué, moins le silence fourni faute de données.
+            processed = self._sink.processedUSecs() / 1e6 - self._silence_bytes / bytes_per_sec
+            played = min(delivered, max(0.0, processed - self.DEVICE_LATENCY_SEC))
+        else:
+            played = max(0.0, delivered - self.OUTPUT_LATENCY_SEC)
+        return self._base + played * self._speed
 
     def _clock_position_unlocked(self) -> float | None:
         pos = self._timeline_position_unlocked()
@@ -384,6 +400,8 @@ class AudioMixerStream:
             return b""
         with self._cond:
             if not self._playing or self._buffered == 0:
+                if self._sink_started:
+                    self._silence_bytes += maxlen
                 return bytes(maxlen)
             out = bytearray()
             while self._chunks and len(out) < maxlen:
@@ -395,6 +413,8 @@ class AudioMixerStream:
                 out += chunk
             self._buffered -= len(out)
             self._consumed += len(out)
+            if len(out) < maxlen:
+                self._silence_bytes += maxlen - len(out)
             self._cond.notify_all()
         if out:
             pcm = np.frombuffer(bytes(out), dtype=np.int16).reshape(-1, self.CHANNELS)
