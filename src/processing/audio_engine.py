@@ -51,10 +51,12 @@ CACHE_DIR = Path.home() / "PyCut" / "cache" / "audio"
 PREROLL_S = 0.25  # amorce des filtres après un saut (écho, compresseur)
 
 # Réglages propres à chaque clip (affichés en tête du panneau, animables)
-CLIP_VOLUME = ParamDef("volume", "Volume", "float", 0.0, VOLUME_MIN_DB, 20.0, 0.5, 1, " dB")
+# Jusqu'à +40 dB : au-delà de 0 dBFS le mixage écrête, ce qui permet de faire saturer le son
+VOLUME_MAX_DB = 40.0
+CLIP_VOLUME = ParamDef("volume", "Volume", "float", 0.0, VOLUME_MIN_DB, VOLUME_MAX_DB, 0.5, 1, " dB")
 CLIP_PAN = ParamDef("pan", "Balance", "float", 0.0, -100.0, 100.0, 1, 0)
 CLIP_AUDIO_PARAMS = (CLIP_VOLUME, CLIP_PAN)
-TRACK_VOLUME = ParamDef("volume", "Volume de la piste", "float", 0.0, VOLUME_MIN_DB, 12.0, 0.5, 1, " dB")
+TRACK_VOLUME = ParamDef("volume", "Volume de la piste", "float", 0.0, VOLUME_MIN_DB, VOLUME_MAX_DB, 0.5, 1, " dB")
 
 
 # Réglages audio d'un clip

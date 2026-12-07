@@ -34,6 +34,10 @@ Ouvrir un nouveau projet et importer V1, V2 et M1 dans l'onglet Médias.
    - [ ] Le son baisse puis se coupe. Recliquer pour le rétablir.
 3. Laisser la lecture aller jusqu'à la fin du fichier.
    - [ ] La lecture s'arrête d'elle-même.
+4. Cliquer sur le bouton « Latence 30 ms » à droite du volume d'écoute.
+   - [ ] Un panneau « Compensation de latence » s'ouvre avec la valeur en millisecondes et un bouton Par défaut.
+5. Mettre 200 ms, fermer puis relancer l'application.
+   - [ ] Le bouton affiche toujours « Latence 200 ms ». Remettre ensuite la valeur par défaut.
 
 ## 2. Clips son dans la timeline
 
@@ -64,7 +68,9 @@ Ouvrir un nouveau projet et importer V1, V2 et M1 dans l'onglet Médias.
    - [ ] Le son de V1 est coupé et le clip affiche « [muet] ».
 6. Sélectionner V1 dans la timeline et appuyer sur M.
    - [ ] Le son revient et la mention « [muet] » disparaît.
-7. Cliquer sur Normaliser.
+7. Mettre le volume à +40 dB.
+   - [ ] Le curseur va jusqu'à +40 dB et le son sature fortement. Revenir à 0 dB.
+8. Cliquer sur Normaliser.
    - [ ] Le volume change pour que la crête du son atteigne -1 dB.
 
 ## 4. Séparer le son d'une vidéo
@@ -119,7 +125,14 @@ Ouvrir un nouveau projet et importer V1, V2 et M1 dans l'onglet Médias.
 8. Dans les préréglages, appliquer « Son - Téléphone » au clip son.
    - [ ] Le son ressemble à un appel téléphonique.
 
-## 7. Transitions
+## 7. Synchronisation de l'image et du son
+
+1. Lire une vidéo où quelqu'un parle face caméra ou tape dans ses mains.
+   - [ ] Le son et le mouvement des lèvres sont calés.
+2. Si l'image est en avance sur le son (fréquent avec un casque Bluetooth), augmenter la latence par pas de 20 ms jusqu'à ce que ce soit calé.
+   - [ ] L'image se recale sans que la lecture s'interrompe.
+
+## 8. Transitions
 
 Le fondu du son suit les transitions des clips qui portent leur son. Commencer par rattacher le son de V1 (carte Son du clip de la vidéo).
 
@@ -128,7 +141,7 @@ Le fondu du son suit les transitions des clips qui portent leur son. Commencer p
 2. Poser une transition au début de V1.
    - [ ] Le son monte en même temps que l'image apparaît.
 
-## 8. Export
+## 9. Export
 
 1. Cliquer sur Exporter et choisir le type « Son seul WAV ».
    - [ ] Le fichier WAV contient le mixage complet (volumes, pistes muettes, effets, transitions).
@@ -137,7 +150,7 @@ Le fondu du son suit les transitions des clips qui portent leur son. Commencer p
 3. Clic droit sur un clip son, menu Audio, « Exporter le son du clip ».
    - [ ] Le fichier ne contient que ce clip, avec ses effets.
 
-## 9. Enregistrement du projet
+## 10. Enregistrement du projet
 
 1. Enregistrer le projet, revenir aux projets puis le rouvrir.
    - [ ] Volumes, images clés, sons séparés, effets audio et réglages des pistes sont conservés.

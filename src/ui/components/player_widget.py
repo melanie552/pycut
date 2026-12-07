@@ -223,6 +223,8 @@ class PlayerWidget(QWidget):
         self.monitor_volume = MonitorVolume()
         self.monitor_volume.volume_changed.connect(self.audio_stream.set_volume)
         self.monitor_volume.mute_toggled.connect(self.audio_stream.set_muted)
+        self.monitor_volume.latency_changed.connect(self.audio_stream.set_device_latency)
+        self.audio_stream.set_device_latency(self.monitor_volume.latency_ms() / 1000.0)
         controls_layout.addWidget(self.monitor_volume)
         self.level_meter = AudioLevelMeter(self.audio_stream.levels)
         controls_layout.addWidget(self.level_meter)

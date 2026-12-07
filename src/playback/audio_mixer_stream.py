@@ -109,7 +109,9 @@ class AudioMixerStream:
     FRAME_BYTES = CHANNELS * 2  # int16 stéréo
     SINK_BUFFER_SEC = 0.10
     OUTPUT_LATENCY_SEC = 0.08  # retard estimé quand la sortie n'est pas mesurable
-    DEVICE_LATENCY_SEC = 0.03  # retard du serveur son (PipeWire / PulseAudio) après la carte
+    DEVICE_LATENCY_SEC = 0.03  # retard par défaut du serveur son (PipeWire / PulseAudio)
+    MIN_LATENCY_SEC = -0.2
+    MAX_LATENCY_SEC = 0.6
     PREFILL_SEC = 0.45  # court : une modification de la timeline s'entend vite
     PAUSED_PREFILL_SEC = 0.25
     BLOCK = 2048
@@ -162,6 +164,7 @@ class AudioMixerStream:
         self._peak_time = 0.0
         self._tempo_pts = 0
         self._silence_bytes = 0  # silence fourni à la carte depuis son démarrage
+        self._device_latency = self.DEVICE_LATENCY_SEC  # compensation réglable dans le lecteur
 
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -347,6 +350,17 @@ class AudioMixerStream:
         if self._sink is not None:
             self._sink.setVolume(0.0 if self._muted else self._volume)
 
+    def set_device_latency(self, seconds: float):
+        """Retard entre la carte son et le son entendu (casque Bluetooth : 0,15 à 0,25 s).
+
+        Plus il est grand, plus l'image est retardée pour rester calée sur le son.
+        """
+        with self._cond:
+            self._device_latency = max(self.MIN_LATENCY_SEC, min(self.MAX_LATENCY_SEC, float(seconds)))
+
+    def device_latency(self) -> float:
+        return self._device_latency
+
     def levels(self) -> tuple[float, float]:
         """Crêtes récentes (0..1) des canaux gauche et droit, pour le vumètre."""
         age = time.monotonic() - self._peak_time
@@ -375,7 +389,7 @@ class AudioMixerStream:
             # La carte prend le son par gros paquets (jusqu'à 0,2 s d'avance) : on se fie
             # à ce qu'elle a réellement joué, moins le silence fourni faute de données.
             processed = self._sink.processedUSecs() / 1e6 - self._silence_bytes / bytes_per_sec
-            played = min(delivered, max(0.0, processed - self.DEVICE_LATENCY_SEC))
+            played = min(delivered, max(0.0, processed - self._device_latency))
         else:
             played = max(0.0, delivered - self.OUTPUT_LATENCY_SEC)
         return self._base + played * self._speed

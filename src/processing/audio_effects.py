@@ -336,7 +336,7 @@ AUDIO_EFFECTS: list[EffectInfo] = [
     _audio(
         "audio_gain", "Gain", "♪", _DYN,
         "Augmente ou baisse le niveau sonore (s'anime par images clés).",
-        [_db("gain", "Gain", 0.0, VOLUME_MIN_DB, 24.0)], process=_gain,
+        [_db("gain", "Gain", 0.0, VOLUME_MIN_DB, 40.0)], process=_gain,
     ),
     _audio(
         "audio_fade", "Fondu audio", "◿", _DYN,

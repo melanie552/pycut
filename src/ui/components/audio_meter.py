@@ -1,13 +1,27 @@
-"""Vumètre stéréo et réglage du volume d'écoute du lecteur."""
+"""Vumètre stéréo, volume d'écoute et compensation de latence du lecteur."""
 
 import math
 import time
 
-from PyQt6.QtCore import QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QRectF, QSettings, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QLinearGradient, QPainter
-from PyQt6.QtWidgets import QHBoxLayout, QSlider, QToolButton, QWidget
+from PyQt6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+    QWidgetAction,
+)
 
 METER_FLOOR_DB = -60.0
+DEFAULT_LATENCY_MS = 30
+LATENCY_RANGE_MS = (-200, 600)
+_SETTINGS_KEY = "audio/latence_ms"
 
 
 def _to_pos(level: float) -> float:
@@ -87,11 +101,59 @@ class AudioLevelMeter(QWidget):
         painter.end()
 
 
+class LatencyPanel(QWidget):
+    """Réglage de la compensation de latence (contenu du menu du bouton « Latence »)."""
+
+    latency_changed = pyqtSignal(int)  # millisecondes
+
+    def __init__(self, value_ms: int, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet("QWidget { background-color: #2D1B4E; color: #E0D0F0; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        title = QLabel("Compensation de latence")
+        title.setStyleSheet("color: #E0B0FF; font-weight: bold;")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "Temps entre l'envoi du son et le moment où on l'entend.\n"
+            "Si l'image est en avance sur le son, augmentez la valeur\n"
+            "(casque Bluetooth : souvent 150 à 250 ms).\n"
+            "Si le son arrive avant l'image, diminuez-la.\n"
+            "N'agit que sur l'aperçu, pas sur l'export."
+        )
+        hint.setStyleSheet("color: #B892D6; font-size: 11px;")
+        layout.addWidget(hint)
+
+        row = QHBoxLayout()
+        self.spin = QSpinBox()
+        self.spin.setRange(*LATENCY_RANGE_MS)
+        self.spin.setSingleStep(10)
+        self.spin.setSuffix(" ms")
+        self.spin.setValue(value_ms)
+        self.spin.setStyleSheet(
+            "background-color: #1A0C2E; color: white; border: 1px solid #3A1F5D;"
+            " border-radius: 3px; padding: 2px 4px;"
+        )
+        self.spin.valueChanged.connect(self.latency_changed.emit)
+        row.addWidget(self.spin, stretch=1)
+        btn_reset = QPushButton(f"Par défaut ({DEFAULT_LATENCY_MS} ms)")
+        btn_reset.setStyleSheet(
+            "background-color: #3A1F5D; color: white; border-radius: 4px; padding: 3px 8px;"
+        )
+        btn_reset.clicked.connect(lambda: self.spin.setValue(DEFAULT_LATENCY_MS))
+        row.addWidget(btn_reset)
+        layout.addLayout(row)
+
+
 class MonitorVolume(QWidget):
-    """Volume d'écoute du lecteur et bouton muet (sans effet sur l'export)."""
+    """Volume d'écoute, bouton muet et compensation de latence (sans effet sur l'export)."""
 
     volume_changed = pyqtSignal(float)
     mute_toggled = pyqtSignal(bool)
+    latency_changed = pyqtSignal(float)  # secondes
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -123,3 +185,42 @@ class MonitorVolume(QWidget):
         )
         self.slider.valueChanged.connect(lambda v: self.volume_changed.emit((v / 100.0) ** 2))
         layout.addWidget(self.slider)
+
+        # Compensation de latence, mémorisée d'une session à l'autre
+        self._settings = QSettings("PyCut", "PyCut")
+        try:
+            value = int(self._settings.value(_SETTINGS_KEY, DEFAULT_LATENCY_MS))
+        except (TypeError, ValueError):
+            value = DEFAULT_LATENCY_MS
+        value = max(LATENCY_RANGE_MS[0], min(LATENCY_RANGE_MS[1], value))
+
+        self.btn_latency = QToolButton()
+        self.btn_latency.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_latency.setStyleSheet(
+            "QToolButton { background-color: #3A1F5D; color: #E0B0FF; border-radius: 4px;"
+            " padding: 3px 6px; font-size: 11px; }"
+            " QToolButton::menu-indicator { image: none; }"
+        )
+        menu = QMenu(self.btn_latency)
+        self.latency_panel = LatencyPanel(value)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(self.latency_panel)
+        menu.addAction(action)
+        self.btn_latency.setMenu(menu)
+        self.latency_panel.latency_changed.connect(self._on_latency_changed)
+        layout.addWidget(self.btn_latency)
+        self._show_latency(value)
+
+    def latency_ms(self) -> int:
+        return self.latency_panel.spin.value()
+
+    def _show_latency(self, value_ms: int):
+        self.btn_latency.setText(f"Latence {value_ms} ms")
+        self.btn_latency.setToolTip(
+            "Compensation de latence de la sortie son (calage de l'image sur le son). Cliquer pour régler."
+        )
+
+    def _on_latency_changed(self, value_ms: int):
+        self._show_latency(value_ms)
+        self._settings.setValue(_SETTINGS_KEY, int(value_ms))
+        self.latency_changed.emit(value_ms / 1000.0)
