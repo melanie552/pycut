@@ -1,9 +1,18 @@
-from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
+import numpy as np
+from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import QGraphicsItem, QGraphicsRectItem
 
 from src.playback.image_decoder import is_image
-from src.playback.media_info import get_media_duration
+from src.playback.media_info import get_media_duration, has_video, is_audio_file
+from src.processing.audio_effects import db_to_gain
+from src.processing.audio_engine import (
+    AUDIO_CACHE,
+    CLIP_VOLUME,
+    PEAKS_PER_SECOND,
+    clip_can_sound,
+    track_is_audible,
+)
 from src.processing.effect_stack import is_adjustment_clip, stack_keyframe_times
 from src.processing.effects_catalog import get_effect_info
 
@@ -11,6 +20,34 @@ EDGE_GRAB_PX = 8  # largeur de la zone de saisie sur les bords d'un clip
 MIN_IMAGE_DURATION_S = 0.2
 RESIZE_STEP_S = 0.1  # pas d'arrondi pendant l'étirement (images, calques)
 TRIM_STEP_S = 0.04  # pas d'arrondi pendant le rognage d'une vidéo (1 image à 25 i/s)
+
+
+class _AudioEvents(QObject):
+    """Relais vers le thread de l'interface : un fichier son vient d'être décodé."""
+
+    ready = pyqtSignal(str)
+
+    def notify(self, path: str):
+        try:
+            self.ready.emit(path)
+        except RuntimeError:
+            pass
+
+
+AUDIO_EVENTS = _AudioEvents()
+AUDIO_CACHE.add_listener(AUDIO_EVENTS.notify)
+
+
+def clip_fits_track(clip: dict, track_type: str) -> bool:
+    """Un calque va sur une piste d'effets, une image sur une piste vidéo, un son sur une piste audio."""
+    if is_adjustment_clip(clip):
+        return track_type == "effect"
+    if track_type == "effect":
+        return False
+    path = clip.get("file_path", "")
+    if track_type == "audio":
+        return not is_image(path)
+    return is_image(path) or (not is_audio_file(path) and has_video(path))
 
 
 class ClipItem(QGraphicsRectItem):
@@ -50,6 +87,10 @@ class ClipItem(QGraphicsRectItem):
             | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
         )
         self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._wave_key = None
+        self._wave_path: QPainterPath | None = None
+        if self._is_media:
+            AUDIO_CACHE.request(clip_data.get("file_path", ""))
         self.update_geometry()
 
     def update_geometry(
@@ -68,7 +109,7 @@ class ClipItem(QGraphicsRectItem):
         self.setPos(0, 0)
         self.setRect(x, y, w, h)
 
-    # ------------------------------------------------------------------ étirement
+    # Étirement par les bords
     def _edge_at(self, item_x: float) -> str | None:
         """Renvoie 'left' / 'right' si le point est sur un bord étirable, sinon None."""
         if not self._resizable:
@@ -144,7 +185,7 @@ class ClipItem(QGraphicsRectItem):
         if scene and hasattr(scene, "ensure_time_capacity"):
             scene.ensure_time_capacity(new_start + new_duration + 60.0, margin=120.0)
 
-    # ------------------------------------------------------------------ souris
+    # Souris
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             edge = self._edge_at(event.pos().x())
@@ -224,8 +265,7 @@ class ClipItem(QGraphicsRectItem):
     def _track_accepts(self, track_index: int) -> bool:
         if not (0 <= track_index < len(self.tracks)):
             return False
-        is_effect_track = self.tracks[track_index].get("type") == "effect"
-        return is_effect_track == is_adjustment_clip(self.clip_data)
+        return clip_fits_track(self.clip_data, self.tracks[track_index].get("type", "video"))
 
     def set_drop_highlight(self, active: bool):
         if getattr(self, "_drop_highlight", False) != active:
@@ -265,7 +305,8 @@ class ClipItem(QGraphicsRectItem):
                 summary,
             )
 
-        times = stack_keyframe_times(effects)
+        audio = self.clip_data.get("audio")
+        times = stack_keyframe_times(effects + ([audio] if isinstance(audio, dict) else []))
         if not times:
             return
         in_point = float(self.clip_data.get("in_point", 0.0))
@@ -292,6 +333,9 @@ class ClipItem(QGraphicsRectItem):
             track_type = self.tracks[track_idx].get("type", "video")
 
         base_color = QColor("#1F6E8C") if track_type == "audio" else QColor("#6C3483")
+        silent = self._is_silenced()
+        if silent and track_type == "audio":
+            base_color = QColor("#2C3E50")
         if is_selected:
             base_color = base_color.lighter(130)
 
@@ -303,6 +347,8 @@ class ClipItem(QGraphicsRectItem):
         )
         painter.setPen(border_pen)
         painter.drawRoundedRect(rect, 5, 5)
+        if track_type == "audio":
+            self._paint_waveform(painter, rect, silent)
 
         text_margin = 6
         if self._resizable:
@@ -317,6 +363,9 @@ class ClipItem(QGraphicsRectItem):
         painter.setPen(QColor("white"))
         painter.setFont(QFont("Sans", 9, QFont.Weight.Bold))
         label = f"{self.clip_data['name']} ({self.clip_data['duration']:.1f}s)"
+        state = self._audio_state_label()
+        if state:
+            label = f"{state}  {label}"
         text_rect = rect.adjusted(text_margin, 2, -text_margin, -12)
         painter.drawText(
             text_rect,
@@ -325,6 +374,66 @@ class ClipItem(QGraphicsRectItem):
         )
         self._paint_effects_info(painter, rect, is_selected)
         self._paint_drop_highlight(painter, rect)
+
+
+    def _is_silenced(self) -> bool:
+        audio = self.clip_data.get("audio")
+        muted = isinstance(audio, dict) and audio.get("muted")
+        idx = int(self.clip_data.get("track_index", 0))
+        return bool(muted or self.clip_data.get("audio_detached") or not track_is_audible(self.tracks, idx))
+
+    def _audio_state_label(self) -> str:
+        if not self._is_media or not clip_can_sound(self.clip_data):
+            return ""
+        if self.clip_data.get("audio_detached"):
+            return "[son séparé]"
+        audio = self.clip_data.get("audio")
+        if isinstance(audio, dict) and audio.get("muted"):
+            return "[muet]"
+        return ""
+
+    def _paint_waveform(self, painter: QPainter, rect: QRectF, silent: bool):
+        """Forme d'onde du son utilisé par le clip, à l'échelle de son volume."""
+        if not self._is_media:
+            return
+        peaks = AUDIO_CACHE.peaks(self.clip_data.get("file_path", ""))
+        if peaks is None or not len(peaks):
+            return
+        audio = self.clip_data.get("audio") or {}
+        volume = CLIP_VOLUME.clamp((audio.get("params") or {}).get("volume", 0.0))
+        in_point = float(self.clip_data.get("in_point", 0.0))
+        duration = float(self.clip_data.get("duration", 0.0))
+        points = max(1, min(int(rect.width()), 1500))  # au-delà, l'oeil ne voit pas la différence
+        key = (points, in_point, duration, volume, len(peaks))
+        if key != self._wave_key:
+            self._wave_key = key
+            self._wave_path = self._build_wave_path(peaks, in_point, duration, points, db_to_gain(volume))
+        if self._wave_path is None:
+            return
+        painter.save()
+        painter.translate(rect.left(), rect.center().y() + 4)
+        painter.scale(rect.width() / points, (rect.height() - 18) / 2.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(120, 140, 150, 110) if silent else QColor(127, 219, 255, 150))
+        painter.drawPath(self._wave_path)
+        painter.restore()
+
+    @staticmethod
+    def _build_wave_path(peaks: np.ndarray, in_point: float, duration: float, points: int, gain: float):
+        edges = (in_point + np.linspace(0.0, duration, points + 1)) * PEAKS_PER_SECOND
+        starts = np.clip(edges[:-1].astype(np.int64), 0, len(peaks) - 1)
+        values = np.maximum.reduceat(peaks, starts) if len(starts) else np.zeros(0, np.float32)
+        values = np.clip(values * gain, 0.0, 1.0)
+        if not values.any():
+            return None
+        path = QPainterPath()
+        path.moveTo(0.0, 0.0)
+        for x, v in enumerate(values):
+            path.lineTo(float(x), -float(v))
+        for x in range(len(values) - 1, -1, -1):
+            path.lineTo(float(x), float(values[x]))
+        path.closeSubpath()
+        return path
 
 
 class EffectItem(ClipItem):

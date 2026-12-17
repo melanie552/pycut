@@ -1,3 +1,4 @@
+import copy
 from pathlib import Path
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
@@ -31,8 +32,17 @@ from src.ui.components.timeline_widget import TimelineWidget
 from src.ui.components.effects_panel import EffectsPanelWidget
 from src.ui.components.effect_controls_panel import EffectControlsPanel
 from src.processing.effect_stack import is_adjustment_clip, new_instance, preset_effects, resolve_clip
-from src.processing.effects_catalog import get_effect_info
-from src.processing.exporter import ExportWorker
+from src.processing.effects_catalog import get_effect_info, is_audio_effect
+from src.processing.exporter import AUDIO_FORMATS, AudioExportWorker, ExportWorker
+
+_EXPORT_FILTERS = {
+    "Vidéo MP4 (*.mp4)": ".mp4",
+    "Son seul WAV (*.wav)": ".wav",
+    "Son seul MP3 (*.mp3)": ".mp3",
+    "Son seul FLAC (*.flac)": ".flac",
+    "Son seul AAC (*.m4a)": ".m4a",
+}
+_AUDIO_FILTERS = ";;".join(k for k, v in _EXPORT_FILTERS.items() if v != ".mp4")
 
 _TABS_STYLE = """
     QTabWidget::pane { border: none; }
@@ -167,10 +177,19 @@ class EditorView(QWidget):
         self.timeline_widget.clip_selected.connect(self._on_timeline_clip_selected)
         self.timeline_widget.playhead_changed.connect(self._on_timeline_scrubbed)
         self.timeline_widget.scene.timeline_changed.connect(self._on_timeline_changed)
+        self.timeline_widget.scene.timeline_changed.connect(self._push_audio_timeline)
+        self.timeline_widget.effects_modified.connect(self._push_audio_timeline)
+        self.effect_controls.effects_changed.connect(self._push_audio_timeline)
+        self.timeline_widget.history_restored.connect(self._push_audio_timeline)
         self.timeline_widget.effects_modified.connect(self._on_effects_modified)
         self.timeline_widget.transition_selected.connect(self._on_transition_selected)
         self.timeline_widget.history_restored.connect(self._on_history_restored)
         self.timeline_widget.history.changed.connect(self._update_history_buttons)
+        self.effect_controls.audio_action.connect(self.timeline_widget._on_audio_action)
+        self.effect_controls.set_detach_check(
+            lambda c: self.timeline_widget.is_visual_clip(c) and not c.get("audio_detached")
+        )
+        self.timeline_widget.export_clip_audio_requested.connect(self._export_clip_audio)
         self.effect_controls.effects_changed.connect(self.timeline_widget.history.schedule)
         self.effect_controls.structure_changed.connect(self.timeline_widget.history.schedule_now)
 
@@ -237,7 +256,24 @@ class EditorView(QWidget):
             seek_ms=int(round(media_sec * 1000)),
             auto_play=auto_play,
             duration_ms=self._clip_media_end_ms(driver),
+            timeline_offset=self._timeline_offset(driver),
         )
+
+    @staticmethod
+    def _timeline_offset(clip: dict) -> float:
+        """Temps timeline - temps média du clip (lien entre le lecteur et le son de la timeline)."""
+        return float(clip["start_time"]) - float(clip.get("in_point", 0.0))
+
+    def _play_gap(self, timeline_time: float, keep_playing: bool):
+        """Pas d'image à afficher : écran noir, le son de la timeline continue si besoin."""
+        self._active_timeline_clip = None
+        total = self.timeline_widget.get_total_duration()
+        self.player_widget.play_gap(timeline_time, keep_playing=keep_playing and timeline_time < total)
+
+    def _push_audio_timeline(self, *_):
+        """Transmet l'état de la timeline au moteur audio (copie, lue par le thread de mixage)."""
+        tracks, clips, _total = self.timeline_widget.export_state()
+        self.player_widget.audio_stream.set_timeline(clips, tracks, self.timeline_widget.get_transitions())
 
     def _sync_layers(self, clip: dict, top: dict | None, timeline_pos: float):
         """Pendant la lecture : gère calque image / changement de clip SANS relancer le son
@@ -272,6 +308,13 @@ class EditorView(QWidget):
 
     def _on_timeline_clip_selected(self, clip_data: dict | None):
         self.effect_controls.set_clip(clip_data)
+        if clip_data and not is_adjustment_clip(clip_data) and not self.timeline_widget.is_visual_clip(clip_data):
+            # Clip son : on se place dessus, l'image affichée reste celle de la timeline
+            start_t = float(clip_data["start_time"])
+            end_t = start_t + float(clip_data["duration"])
+            if not (start_t <= self.timeline_widget.get_playhead_time() < end_t):
+                self._seek_timeline(start_t)
+            return
         if clip_data and is_adjustment_clip(clip_data):
             # Calque d'effets : on amène la tête de lecture dessus pour voir son action
             start_t = float(clip_data["start_time"])
@@ -293,6 +336,7 @@ class EditorView(QWidget):
                 seek_ms=int(round(media_sec * 1000)),
                 auto_play=False,
                 duration_ms=self._clip_media_end_ms(clip_data),
+                timeline_offset=self._timeline_offset(clip_data),
             )
             self._sync_effects(playhead_t)
 
@@ -308,11 +352,7 @@ class EditorView(QWidget):
                 clip, time_sec, auto_play=self.player_widget.is_playing()
             )
         else:
-            self._active_timeline_clip = None
-            self.player_widget.clock.seek(time_sec)
-            self.player_widget.show_black_screen(
-                keep_playing=self.player_widget.is_playing()
-            )
+            self._play_gap(time_sec, keep_playing=self.player_widget.is_playing())
         self._sync_effects(time_sec)
 
     def _start_timeline_playback(self):
@@ -323,9 +363,7 @@ class EditorView(QWidget):
             self._activate_clip_at(clip, t, auto_play=True)
             return
 
-        self._active_timeline_clip = None
-        self.player_widget.clock.seek(t)
-        self.player_widget.show_black_screen(keep_playing=True)
+        self._play_gap(t, keep_playing=True)
 
     def _on_player_tick(self, position_ms: int, duration_ms: int):
         # Cas 1 : écran noir -> MasterClock porte directement le temps de la timeline
@@ -336,6 +374,8 @@ class EditorView(QWidget):
             clip = self.timeline_widget.get_clip_at(next_t)
             if clip:
                 self._activate_clip_at(clip, next_t, auto_play=True)
+            elif next_t >= self.timeline_widget.get_total_duration():
+                self._play_gap(next_t, keep_playing=False)  # fin du montage
             return
 
         # Cas 2 : lecture d'un clip actif
@@ -384,13 +424,10 @@ class EditorView(QWidget):
             if next_clip["start_time"] <= clip_end + 0.05:
                 self._activate_clip_at(next_clip, next_clip["start_time"], auto_play=True)
             else:
-                self._active_timeline_clip = None
-                self.player_widget.clock.seek(clip_end)
-                self.player_widget.show_black_screen(keep_playing=True)
+                self._play_gap(clip_end, keep_playing=True)
         else:
-            self._active_timeline_clip = None
-            self.player_widget.clock.seek(clip_end)
-            self.player_widget.show_black_screen(keep_playing=False)
+            # Plus d'image, mais du son peut encore suivre (musique de fin)
+            self._play_gap(clip_end, keep_playing=True)
 
     def _load_existing_project(self):
         if not self.file_path:
@@ -412,6 +449,7 @@ class EditorView(QWidget):
         clips = data.get("clips") or []
         if tracks or clips:
             self.timeline_widget.load_state(tracks, clips, data.get("transitions") or [])
+        self._push_audio_timeline()
 
         video_path = data.get("video_path")
         if video_path:
@@ -471,35 +509,63 @@ class EditorView(QWidget):
             return
 
         default_name = f"{self.project_name}.mp4"
-        path, _ = QFileDialog.getSaveFileName(
+        path, chosen = QFileDialog.getSaveFileName(
             self,
-            "Exporter la vidéo",
+            "Exporter le montage",
             str(Path.home() / "Videos" / default_name),
-            "Vidéo MP4 (*.mp4)",
+            ";;".join(_EXPORT_FILTERS),
         )
         if not path:
             return
-        if not path.lower().endswith(".mp4"):
-            path += ".mp4"
+        ext = Path(path).suffix.lower()
+        if ext not in AUDIO_FORMATS and ext != ".mp4":
+            ext = _EXPORT_FILTERS.get(chosen, ".mp4")
+            path += ext
 
-        # On coupe la lecture pour libérer le CPU pendant l'export
-        self.player_widget.stop_and_release()
+        transitions = self.timeline_widget.get_transitions()
+        if ext in AUDIO_FORMATS:
+            worker = AudioExportWorker(tracks, clips, transitions, 0.0, total_duration, path, parent=self)
+        else:
+            worker = ExportWorker(tracks, clips, total_duration, path, transitions=transitions, parent=self)
+        self._start_export(worker, "Export en cours…")
 
-        self._export_dialog = QProgressDialog("Export en cours…", "Annuler", 0, 100, self)
+    def _start_export(self, worker, label: str):
+        # On met la lecture en pause pour libérer le CPU pendant l'export
+        self.player_widget.pause_playback()
+
+        self._export_dialog = QProgressDialog(label, "Annuler", 0, 100, self)
         self._export_dialog.setWindowTitle("Exporter")
         self._export_dialog.setMinimumDuration(0)
         self._export_dialog.setAutoClose(False)
         self._export_dialog.setAutoReset(False)
 
-        self._export_worker = ExportWorker(
-            tracks, clips, total_duration, path,
-            transitions=self.timeline_widget.get_transitions(), parent=self,
+        self._export_worker = worker
+        worker.progress.connect(self._export_dialog.setValue)
+        worker.finished_ok.connect(self._on_export_done)
+        worker.failed.connect(self._on_export_failed)
+        self._export_dialog.canceled.connect(worker.cancel)
+        worker.start()
+
+    def _export_clip_audio(self, clip: dict):
+        """Enregistre le son d'un clip (volume, balance et effets compris) dans un fichier."""
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+        name = Path(clip.get("name") or "son").stem
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Exporter le son du clip", str(Path.home() / "Music" / f"{name}.wav"), _AUDIO_FILTERS
         )
-        self._export_worker.progress.connect(self._export_dialog.setValue)
-        self._export_worker.finished_ok.connect(self._on_export_done)
-        self._export_worker.failed.connect(self._on_export_failed)
-        self._export_dialog.canceled.connect(self._export_worker.cancel)
-        self._export_worker.start()
+        if not path:
+            return
+        if Path(path).suffix.lower() not in AUDIO_FORMATS:
+            path += _EXPORT_FILTERS.get(chosen, ".wav")
+        solo = copy.deepcopy(clip)
+        solo["track_index"] = 0
+        solo["audio_detached"] = False
+        solo.setdefault("audio", {})["muted"] = False
+        worker = AudioExportWorker(
+            [{"type": "audio"}], [solo], [], float(clip["start_time"]), float(clip["duration"]), path, parent=self
+        )
+        self._start_export(worker, "Export du son…")
 
     def _close_export_dialog(self):
         if self._export_dialog is not None:
@@ -509,7 +575,7 @@ class EditorView(QWidget):
 
     def _on_export_done(self, path: str):
         self._close_export_dialog()
-        QMessageBox.information(self, "PyCut", f"Vidéo exportée :\n{path}")
+        QMessageBox.information(self, "PyCut", f"Fichier exporté :\n{path}")
 
     def _on_export_failed(self, message: str):
         self._close_export_dialog()
@@ -525,6 +591,10 @@ class EditorView(QWidget):
         """Double-clic dans la bibliothèque : sur le clip sélectionné, sinon nouveau calque."""
         if self.effect_controls.clip() is not None:
             self.effect_controls.add_effect(effect_id)
+        elif is_audio_effect(effect_id):
+            QMessageBox.information(
+                self, "PyCut", "Sélectionnez d'abord dans la timeline le clip dont vous voulez traiter le son."
+            )
         else:
             self.timeline_widget.add_adjustment_layer(
                 self.timeline_widget.get_playhead_time(),
@@ -535,6 +605,10 @@ class EditorView(QWidget):
     def _on_preset_selected(self, name: str):
         if self.effect_controls.clip() is not None:
             self.effect_controls.add_preset(name)
+        elif all(is_audio_effect(e["effect_id"]) for e in preset_effects(name)):
+            QMessageBox.information(
+                self, "PyCut", "Sélectionnez d'abord dans la timeline le clip dont vous voulez traiter le son."
+            )
         else:
             self.timeline_widget.add_adjustment_layer(
                 self.timeline_widget.get_playhead_time(), preset_effects(name), name

@@ -7,13 +7,23 @@ import math
 
 from src.processing import transitions as trx
 from src.processing.effect_stack import is_adjustment_clip, normalize_clip
-from src.ui.components.clip_item import ClipItem, EffectItem
+from src.processing.audio_engine import TRACK_VOLUME, link_group
+from src.ui.components.clip_item import AUDIO_EVENTS, ClipItem, EffectItem
 from src.ui.components.transition_item import TransitionItem
 
 HEADER_WIDTH = 125
 RULER_HEIGHT = 28
 TRACK_HEIGHT = 52
 SNAP_PX = 8.0
+TRACK_BUTTON_W = 18
+TRACK_BUTTON_H = 16
+
+
+def track_button_rect(track_index: int, which: str) -> QRectF:
+    """Bouton M (muet) ou S (solo) dans l'en-tête d'une piste."""
+    y = RULER_HEIGHT + track_index * TRACK_HEIGHT + (TRACK_HEIGHT - TRACK_BUTTON_H) / 2
+    x = HEADER_WIDTH - 2 * (TRACK_BUTTON_W + 3) if which == "mute" else HEADER_WIDTH - (TRACK_BUTTON_W + 3)
+    return QRectF(x, y, TRACK_BUTTON_W, TRACK_BUTTON_H)
 
 
 class TimelineScene(QGraphicsScene):
@@ -47,6 +57,7 @@ class TimelineScene(QGraphicsScene):
         # Connecté en premier : les transitions sont recalées avant tout autre abonné
         self.timeline_changed.connect(self.sync_transition_items)
         self.selectionChanged.connect(self._on_selection_changed)
+        AUDIO_EVENTS.ready.connect(self._on_audio_ready)
         self._setup_playhead()
         self._update_scene_rect()
 
@@ -135,6 +146,39 @@ class TimelineScene(QGraphicsScene):
     def notify_timeline_changed(self):
         self.timeline_changed.emit()
 
+    def _on_audio_ready(self, path: str):
+        """Un fichier vient d'être décodé : on peut dessiner sa forme d'onde."""
+        for item in self.clip_items:
+            if item.clip_data.get("file_path") == path:
+                item.update()
+
+    def _refresh_headers(self):
+        self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.BackgroundLayer)
+        self.update()
+
+    def toggle_track_flag(self, track_index: int, flag: str):
+        """Active / désactive « muted » ou « solo » sur une piste."""
+        if not (0 <= track_index < len(self.tracks)):
+            return
+        track = self.tracks[track_index]
+        track[flag] = not track.get(flag, False)
+        self._refresh_headers()
+        for item in self.clip_items:
+            item.update()
+        self.timeline_changed.emit()
+
+    def set_track_volume(self, track_index: int, volume_db: float):
+        if 0 <= track_index < len(self.tracks):
+            self.tracks[track_index]["volume"] = TRACK_VOLUME.clamp(volume_db)
+            self._refresh_headers()
+            self.timeline_changed.emit()
+
+    def track_at(self, pos) -> int | None:
+        if pos.y() <= RULER_HEIGHT:
+            return None
+        idx = math.floor((pos.y() - RULER_HEIGHT) / TRACK_HEIGHT)
+        return idx if 0 <= idx < len(self.tracks) else None
+
     def _on_selection_changed(self):
         selected = self.selectedItems()
         if selected and isinstance(selected[0], TransitionItem):
@@ -199,6 +243,10 @@ class TimelineScene(QGraphicsScene):
         target_item.update_geometry(self.pps, self.tracks)
 
         right_in = round(old_in + delta, 3)
+        # Vidéo au son séparé ou son séparé : les deux moitiés restent reliées
+        group = link_group(left_data)
+        if group and (left_data.get("audio_detached") or left_data.get("linked_to")):
+            left_data["link_group"] = group
         # Copie profonde : chaque moitié a ses propres réglages d'effets.
         # Les images clés sont en temps média, elles restent donc bien placées.
         right_data = copy.deepcopy(left_data)
@@ -267,11 +315,27 @@ class TimelineScene(QGraphicsScene):
                 QColor("#7FDBFF") if is_audio else QColor("#F5B041") if is_effect else QColor("#E0B0FF")
             )
             painter.setFont(QFont("Sans", 9, QFont.Weight.Bold))
+            name_width = HEADER_WIDTH - 12 if is_effect else HEADER_WIDTH - 2 * (TRACK_BUTTON_W + 3) - 10
+            name_rect = QRectF(8, y, name_width, TRACK_HEIGHT)
+            volume = float(track.get("volume", 0.0) or 0.0)
+            if not is_effect and volume:
+                name_rect = QRectF(8, y, name_width, TRACK_HEIGHT - 12)
             painter.drawText(
-                QRectF(8, y, HEADER_WIDTH - 12, TRACK_HEIGHT),
-                Qt.AlignmentFlag.AlignVCenter,
-                f"{badge} {track['name']}",
+                name_rect,
+                Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
+                painter.fontMetrics().elidedText(f"{badge} {track['name']}", Qt.TextElideMode.ElideRight, int(name_width)),
             )
+            if not is_effect:
+                if volume:
+                    painter.setFont(QFont("Sans", 7))
+                    painter.setPen(QColor("#B892D6"))
+                    painter.drawText(
+                        QRectF(8, y + TRACK_HEIGHT - 20, name_width, 14),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        f"{volume:+.1f} dB",
+                    )
+                self._draw_track_button(painter, idx, "mute", "M", bool(track.get("muted")), QColor("#C0392B"))
+                self._draw_track_button(painter, idx, "solo", "S", bool(track.get("solo")), QColor("#D4AC0D"))
 
             if idx == self.selected_track_index:
                 painter.save()
@@ -292,8 +356,29 @@ class TimelineScene(QGraphicsScene):
             mins, secs = divmod(sec, 60)
             painter.drawText(int(x) + 3, RULER_HEIGHT - 10, f"{mins:02d}:{secs:02d}")
 
+    def _draw_track_button(self, painter: QPainter, idx: int, which: str, text: str, active: bool, color: QColor):
+        rect = track_button_rect(idx, which)
+        painter.save()
+        painter.setPen(QPen(QColor("#5D2A80"), 1))
+        painter.setBrush(color if active else QColor("#25133E"))
+        painter.drawRoundedRect(rect, 3, 3)
+        painter.setPen(QColor("white") if active else QColor("#8E7AA8"))
+        painter.setFont(QFont("Sans", 7, QFont.Weight.Bold))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
+
     def mousePressEvent(self, event):
         pos = event.scenePos()
+
+        # Boutons muet / solo de l'en-tête d'une piste
+        if event.button() == Qt.MouseButton.LeftButton and 0.0 <= pos.x() <= HEADER_WIDTH:
+            idx = self.track_at(pos)
+            if idx is not None and self.tracks[idx].get("type") != "effect":
+                for which, flag in (("mute", "muted"), ("solo", "solo")):
+                    if track_button_rect(idx, which).contains(pos):
+                        self.toggle_track_flag(idx, flag)
+                        event.accept()
+                        return
 
         # 1. Clic sur le playhead (n'importe où sur sa hauteur) ou sur la règle
         if self._is_near_playhead(pos) or (
@@ -348,6 +433,15 @@ class TimelineScene(QGraphicsScene):
 
         end_time = clip_data["start_time"] + clip_data["duration"]
         self.ensure_time_capacity(end_time + 60.0, margin=120.0)
+
+    def remove_clip(self, clip_data: dict):
+        item = self.item_for_clip(clip_data)
+        if item is None:
+            return
+        if item.isSelected():
+            item.setSelected(False)
+        self.clip_items.remove(item)
+        self.removeItem(item)
 
     def remove_selected_clip(self):
         for item in list(self.selectedItems()):

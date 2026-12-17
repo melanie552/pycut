@@ -14,6 +14,15 @@ from src.processing.effect_stack import (
 )
 from src.processing.frame_source import FrameSource, fit_frame
 from src.processing import transitions as trx
+from src.processing.audio_engine import render_range
+
+AUDIO_SHARE = 15  # part de la progression consacrée au mixage du son (%)
+AUDIO_FORMATS = {
+    ".wav": ("pcm_s16le", "s16"),
+    ".mp3": ("libmp3lame", "s16p"),
+    ".flac": ("flac", "s16"),
+    ".m4a": ("aac", "fltp"),
+}
 
 SAMPLE_RATE = 44100
 CHANNELS = 2
@@ -45,7 +54,7 @@ class ExportWorker(QThread):
     def cancel(self):
         self._cancel = True
 
-    # ------------------------------------------------------------ helpers
+    # Outils
     def _is_video_clip(self, clip: dict) -> bool:
         if is_adjustment_clip(clip) or not clip.get("file_path"):
             return False
@@ -74,64 +83,17 @@ class ExportWorker(QThread):
         f = render_effects(f, resolve_clip(clip, t))
         return fit_frame(f, width, height)
 
-    def _decode_clip_audio(self, clip: dict) -> np.ndarray | None:
-        """PCM int16 stéréo 44.1 kHz du clip, déjà coupé sur [in_point, in_point+duration]."""
-        try:
-            container = av.open(clip["file_path"])
-        except Exception:
-            return None
-        stream = next((s for s in container.streams.audio), None)
-        if stream is None:
-            container.close()
-            return None
-
-        in_point = float(clip.get("in_point", 0.0))
-        need_end = in_point + float(clip["duration"])
-        resampler = av.AudioResampler(format="s16", layout="stereo", rate=SAMPLE_RATE)
-        parts: list[np.ndarray] = []
-        total = 0
-        try:
-            for frame in container.decode(stream):
-                for rf in resampler.resample(frame):
-                    pcm = np.frombuffer(rf.to_ndarray().tobytes(), dtype=np.int16)
-                    pcm = pcm[: (pcm.size // CHANNELS) * CHANNELS].reshape(-1, CHANNELS)
-                    parts.append(pcm)
-                    total += len(pcm)
-                if total / SAMPLE_RATE >= need_end:
-                    break
-        finally:
-            container.close()
-        if not parts:
-            return None
-        pcm = np.concatenate(parts)
-        a = int(in_point * SAMPLE_RATE)
-        b = int(need_end * SAMPLE_RATE)
-        return pcm[a:b]
-
-    def _mix_audio(self, n_samples: int) -> np.ndarray:
-        mix = np.zeros((n_samples, CHANNELS), dtype=np.float32)
-        for clip in self.clips:
-            if self._cancel:
-                break
-            if is_adjustment_clip(clip) or not clip.get("file_path"):
-                continue
-            pcm = self._decode_clip_audio(clip)
-            if pcm is None:
-                continue
-            start = int(float(clip["start_time"]) * SAMPLE_RATE)
-            end = min(start + len(pcm), n_samples)
-            if end > start:
-                mix[start:end] += pcm[: end - start].astype(np.float32)
-        return np.clip(mix, -32768, 32767).astype(np.int16)
-
-    # ---------------------------------------------------------------- run
+    # Rendu
     def run(self):
         source = FrameSource()
         container = None
         try:
             video_clips = [c for c in self.clips if self._is_video_clip(c)]
             if not video_clips:
-                self.failed.emit("Aucun clip vidéo à exporter.")
+                self.failed.emit(
+                    "Aucun clip vidéo à exporter.\n"
+                    "Pour n'exporter que le son, choisissez un format audio (WAV, MP3, FLAC ou M4A)."
+                )
                 return
 
             # Résolution = celle du premier clip vidéo (par ordre sur la timeline)
@@ -148,11 +110,16 @@ class ExportWorker(QThread):
                 self.failed.emit("La timeline est vide.")
                 return
 
-            # Audio : mixé en amont (toutes les pistes)
-            audio = self._mix_audio(n_samples)
-            if self._cancel:
+            # Audio : mixé en amont par le moteur de la lecture (pistes, volumes, effets)
+            audio = render_range(
+                self.clips, self.tracks, self.transitions, 0.0, self.total_duration,
+                progress=lambda f: self.progress.emit(int(f * AUDIO_SHARE)),
+                cancelled=lambda: self._cancel,
+            )
+            if audio is None or self._cancel:
                 self.failed.emit("Export annulé.")
                 return
+            audio = audio[:n_samples]
 
             container = av.open(self.output_path, "w")
             try:
@@ -225,7 +192,7 @@ class ExportWorker(QThread):
                 push_audio_until(int((i + 1) / fps * SAMPLE_RATE))
 
                 if i % 5 == 0:
-                    self.progress.emit(int(i * 100 / total_frames))
+                    self.progress.emit(AUDIO_SHARE + int(i * (100 - AUDIO_SHARE) / total_frames))
 
             push_audio_until(len(audio))
             for pkt in vstream.encode():
@@ -246,3 +213,73 @@ class ExportWorker(QThread):
                     container.close()
                 except Exception:
                     pass
+
+
+def write_audio_file(path: str, pcm: np.ndarray, rate: int = SAMPLE_RATE):
+    """Encode un PCM int16 stéréo dans un fichier son (format choisi par l'extension)."""
+    ext = "." + path.rsplit(".", 1)[-1].lower()
+    codec, fmt = AUDIO_FORMATS.get(ext, AUDIO_FORMATS[".wav"])
+    with av.open(path, "w") as container:
+        stream = container.add_stream(codec, rate=rate)
+        stream.layout = "stereo"
+        if codec == "libmp3lame":
+            stream.bit_rate = 256000
+        elif codec == "aac":
+            stream.bit_rate = 192000
+        frame_size = stream.codec_context.frame_size or 4096
+        pos = 0
+        total = len(pcm)
+        resampler = av.AudioResampler(format=fmt, layout="stereo", rate=rate)
+        while pos < total:
+            chunk = pcm[pos : pos + frame_size]
+            if len(chunk) < frame_size and codec in ("aac", "libmp3lame"):
+                chunk = np.vstack([chunk, np.zeros((frame_size - len(chunk), CHANNELS), np.int16)])
+            frame = av.AudioFrame.from_ndarray(
+                np.ascontiguousarray(chunk).reshape(1, -1), format="s16", layout="stereo"
+            )
+            frame.sample_rate = rate
+            frame.pts = pos
+            frame.time_base = Fraction(1, rate)
+            for converted in resampler.resample(frame):
+                for pkt in stream.encode(converted):
+                    container.mux(pkt)
+            pos += frame_size
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+
+class AudioExportWorker(QThread):
+    """Export du son seul (toute la timeline ou un clip) dans un fichier WAV, MP3, FLAC ou M4A."""
+
+    progress = pyqtSignal(int)
+    finished_ok = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, tracks, clips, transitions, start, duration, output_path, parent=None):
+        super().__init__(parent)
+        self.tracks = tracks
+        self.clips = [normalize_clip(dict(c)) for c in clips]
+        self.transitions = list(transitions or [])
+        self.start_time = float(start)
+        self.duration = float(duration)
+        self.output_path = str(output_path)
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            pcm = render_range(
+                self.clips, self.tracks, self.transitions, self.start_time, self.duration,
+                progress=lambda f: self.progress.emit(int(f * 90)),
+                cancelled=lambda: self._cancel,
+            )
+            if pcm is None:
+                self.failed.emit("Export annulé.")
+                return
+            write_audio_file(self.output_path, pcm)
+            self.progress.emit(100)
+            self.finished_ok.emit(self.output_path)
+        except Exception as exc:
+            self.failed.emit(f"Erreur pendant l'export du son : {exc}")

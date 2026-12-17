@@ -3,6 +3,7 @@ from PyQt6.QtGui import QDrag
 from PyQt6.QtWidgets import QAbstractItemView, QListWidget
 
 from src.playback.image_decoder import is_image
+from src.playback.media_info import AUDIO_EXTENSIONS
 
 
 class MediaListWidget(QListWidget):
@@ -72,7 +73,7 @@ class MediaListWidget(QListWidget):
             file_paths = []
             for url in event.mimeData().urls():
                 path = url.toLocalFile()
-                if path.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mp3", ".wav")) or is_image(path):
+                if path.lower().endswith((".mp4", ".avi", ".mov", ".mkv", *AUDIO_EXTENSIONS)) or is_image(path):
                     file_paths.append(path)
             if file_paths:
                 self.files_dropped.emit(file_paths)

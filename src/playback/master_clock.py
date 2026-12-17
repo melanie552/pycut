@@ -69,7 +69,11 @@ class MasterClock:
             self._running = False
 
     def seek(self, seconds: float):
-        self._base_time = max(0.0, float(seconds))
-        self._last_monotonic = time.monotonic()
+        self.seek_silent(seconds)
         if self._audio is not None:
             self._audio.seek(self._base_time)
+
+    def seek_silent(self, seconds: float):
+        """Repositionne l'horloge sans toucher au son (changement de clip en pleine lecture)."""
+        self._base_time = max(0.0, float(seconds))
+        self._last_monotonic = time.monotonic()

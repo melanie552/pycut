@@ -5,17 +5,20 @@ Chaque effet déclare ses paramètres (ParamDef) : l'interface génère ses
 contrôles automatiquement (curseur, case à cocher, liste) et le moteur
 (effect_stack.py) sait les animer par images clés.
 
+Les effets audio sont décrits dans audio_effects.py et ajoutés à la fin de
+ce catalogue (même bibliothèque, même pile d'effets par clip).
+
 Le rendu se fait avec OpenCV sur une image BGR uint8. Les tailles en pixels
 (rayon de flou, taille des blocs...) sont exprimées pour une image de
 référence de 1080 px de haut puis mises à l'échelle : l'aperçu (image réduite)
 et l'export (pleine résolution) donnent donc le même résultat visuel.
 """
 
-from dataclasses import dataclass, field
-from typing import Any, Callable
-
 import cv2
 import numpy as np
+
+from src.processing.audio_effects import AUDIO_CATEGORIES, AUDIO_EFFECTS
+from src.processing.effect_types import EffectInfo, ParamDef, RenderContext
 
 REFERENCE_HEIGHT = 1080.0
 
@@ -25,65 +28,7 @@ CATEGORIES: list[str] = [
     "Stylisation",
     "Transformation",
     "Fondus",
-]
-
-
-@dataclass(frozen=True)
-class ParamDef:
-    id: str
-    label: str
-    kind: str = "float"  # float | int | bool | choice
-    default: Any = 0.0
-    minimum: float = 0.0
-    maximum: float = 100.0
-    step: float = 1.0
-    decimals: int = 0
-    suffix: str = ""
-    choices: tuple[tuple[str, str], ...] = ()  # (valeur, libellé)
-
-    @property
-    def animatable(self) -> bool:
-        return self.kind in ("float", "int")
-
-    def clamp(self, value: Any) -> Any:
-        if self.kind == "bool":
-            return bool(value)
-        if self.kind == "choice":
-            valid = [c[0] for c in self.choices]
-            return value if value in valid else self.default
-        try:
-            v = float(value)
-        except (TypeError, ValueError):
-            return self.default
-        v = max(self.minimum, min(self.maximum, v))
-        return int(round(v)) if self.kind == "int" else round(v, max(self.decimals, 3))
-
-
-@dataclass(frozen=True)
-class RenderContext:
-    time: float  # secondes écoulées depuis le début du clip
-    duration: float  # durée du clip sur la timeline
-    scale: float  # hauteur de l'image / 1080
-
-
-@dataclass(frozen=True)
-class EffectInfo:
-    id: str
-    name: str
-    icon: str
-    category: str
-    description: str
-    params: tuple[ParamDef, ...] = ()
-    render: Callable[[np.ndarray, dict, RenderContext], np.ndarray] | None = field(
-        default=None, compare=False, repr=False
-    )
-    time_dependent: bool = False  # rendu qui varie avec le temps (fondu, grain)
-
-    def defaults(self) -> dict[str, Any]:
-        return {p.id: p.default for p in self.params}
-
-    def param(self, param_id: str) -> ParamDef | None:
-        return next((p for p in self.params if p.id == param_id), None)
+] + AUDIO_CATEGORIES
 
 
 def _lut(values: np.ndarray) -> np.ndarray:
@@ -642,6 +587,8 @@ AVAILABLE_EFFECTS: list[EffectInfo] = [
     ),
 ]
 
+AVAILABLE_EFFECTS += AUDIO_EFFECTS
+
 _BY_ID: dict[str, EffectInfo] = {e.id: e for e in AVAILABLE_EFFECTS}
 
 
@@ -649,10 +596,22 @@ def get_effect_info(effect_id: str) -> EffectInfo | None:
     return _BY_ID.get(effect_id)
 
 
-def effects_by_category() -> list[tuple[str, list[EffectInfo]]]:
-    return [
-        (cat, [e for e in AVAILABLE_EFFECTS if e.category == cat]) for cat in CATEGORIES
-    ]
+def is_audio_effect(effect_id: str) -> bool:
+    info = _BY_ID.get(effect_id)
+    return info is not None and info.is_audio
+
+
+def effects_by_category(domain: str | None = None) -> list[tuple[str, list[EffectInfo]]]:
+    """Effets groupés par catégorie (domain : "video", "audio" ou None pour tous)."""
+    out = []
+    for cat in CATEGORIES:
+        effects = [
+            e for e in AVAILABLE_EFFECTS
+            if e.category == cat and (domain is None or e.domain == domain)
+        ]
+        if effects:
+            out.append((cat, effects))
+    return out
 
 
 def apply_effect(

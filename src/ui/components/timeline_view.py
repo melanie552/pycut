@@ -2,6 +2,8 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QGraphicsView, QMenu
 
 from src.playback.image_decoder import is_image
+from src.playback.media_info import AUDIO_EXTENSIONS
+from src.processing.audio_engine import clip_audio, clip_can_sound
 from src.processing.effect_stack import EFFECTS_CLIPBOARD, is_adjustment_clip
 from src.processing.transitions import TRANSITIONS
 from src.ui.components.clip_item import ClipItem
@@ -26,6 +28,10 @@ class TimelineView(QGraphicsView):
     # (type de transition, clip, bord "start" | "end")
     transition_requested = pyqtSignal(str, object, str)
     snapping_toggled = pyqtSignal(bool)
+    # (action audio, clip ou None pour la sélection)
+    audio_action_requested = pyqtSignal(str, object)
+    # (action, index de piste)
+    track_action_requested = pyqtSignal(str, int)
 
     def __init__(self, scene: TimelineScene, parent=None):
         super().__init__(scene, parent)
@@ -126,7 +132,7 @@ class TimelineView(QGraphicsView):
         elif mime.hasUrls():
             for url in mime.urls():
                 candidate = url.toLocalFile()
-                if candidate.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mp3", ".wav")) or is_image(candidate):
+                if candidate.lower().endswith((".mp4", ".avi", ".mov", ".mkv", *AUDIO_EXTENSIONS)) or is_image(candidate):
                     file_path = candidate
                     break
 
@@ -170,7 +176,54 @@ class TimelineView(QGraphicsView):
         clip["effects"] = []
         self.scene().notify_effects_modified(clip)
 
+    def _track_menu(self, event, track_index: int):
+        scene: TimelineScene = self.scene()
+        track = scene.tracks[track_index]
+        menu = QMenu(self)
+        if track.get("type") != "effect":
+            a = menu.addAction("Piste muette\tclic sur M", lambda: self.track_action_requested.emit("muted", track_index))
+            a.setCheckable(True)
+            a.setChecked(bool(track.get("muted")))
+            a = menu.addAction("Piste en solo\tclic sur S", lambda: self.track_action_requested.emit("solo", track_index))
+            a.setCheckable(True)
+            a.setChecked(bool(track.get("solo")))
+            menu.addSeparator()
+            menu.addAction("Volume de la piste…", lambda: self.track_action_requested.emit("volume", track_index))
+            a = menu.addAction("Remettre le volume à 0 dB", lambda: self.track_action_requested.emit("reset_volume", track_index))
+            a.setEnabled(bool(track.get("volume")))
+            menu.addSeparator()
+        menu.addAction("Renommer la piste…", lambda: self.track_action_requested.emit("rename", track_index))
+        menu.exec(event.globalPos())
+
+    def _add_audio_menu(self, menu: QMenu, clip: dict):
+        if not clip_can_sound(clip):
+            return
+        audio_menu = menu.addMenu("♪  Audio")
+        muted = bool(clip_audio(clip).get("muted"))
+        emit = self.audio_action_requested.emit
+        audio_menu.addAction(
+            ("Rétablir le son du clip" if muted else "Couper le son du clip") + "\tM",
+            lambda: emit("toggle_mute", None),
+        )
+        scene: TimelineScene = self.scene()
+        idx = int(clip.get("track_index", 0))
+        on_video_track = 0 <= idx < len(scene.tracks) and scene.tracks[idx].get("type") == "video"
+        if on_video_track:
+            if clip.get("audio_detached"):
+                audio_menu.addAction("Rattacher le son à la vidéo", lambda: emit("reattach", clip))
+            else:
+                audio_menu.addAction("Séparer le son de la vidéo\tCtrl+L", lambda: emit("detach", clip))
+        audio_menu.addAction("Normaliser le volume (crête à -1 dB)", lambda: emit("normalize", None))
+        audio_menu.addSeparator()
+        audio_menu.addAction("Exporter le son du clip…", lambda: emit("export", clip))
+
     def contextMenuEvent(self, event):
+        scene_pos = self.mapToScene(event.pos())
+        if scene_pos.x() <= HEADER_WIDTH:
+            idx = self.scene().track_at(scene_pos)
+            if idx is not None:
+                self._track_menu(event, idx)
+                return
         for it in self.items(event.pos()):
             if isinstance(it, TransitionItem):
                 self.scene().clearSelection()
@@ -213,6 +266,7 @@ class TimelineView(QGraphicsView):
         a.setEnabled(bool(effects))
 
         if not is_adjustment_clip(clip):
+            self._add_audio_menu(menu, clip)
             tr_menu = menu.addMenu("⧓  Transitions")
             for edge, title in (("start", "Au début du clip"), ("end", "À la fin du clip")):
                 sub = tr_menu.addMenu(title)
@@ -250,6 +304,10 @@ class TimelineView(QGraphicsView):
             self.copy_effects()
         elif (mods & ctrl_shift) == ctrl_shift and event.key() == Qt.Key.Key_V:
             self.paste_effects()
+        elif event.key() == Qt.Key.Key_M and no_mods:
+            self.audio_action_requested.emit("toggle_mute", None)
+        elif event.key() == Qt.Key.Key_L and mods == Qt.KeyboardModifier.ControlModifier:
+            self.audio_action_requested.emit("detach", None)
         elif event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.scene().remove_selected_clip()
         elif event.key() == Qt.Key.Key_C and not (

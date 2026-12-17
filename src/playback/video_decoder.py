@@ -133,7 +133,9 @@ class VideoDecoder(QObject):
             if not frames:
                 return None
             pts, img = frames[0]
-            if pts > seconds + period:
+            # Une image ne s'affiche qu'à son heure (au lieu d'une image d'avance),
+            # sinon l'image précède le son.
+            if pts > seconds + 0.25 * period:
                 return None
             if pts == self._last_shown_pts:
                 if dropped:
